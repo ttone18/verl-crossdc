@@ -50,7 +50,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Wait for NexScheduler /health
+  # Wait for NexScheduler /health
 for i in $(seq 1 60); do
   if curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/health" >/dev/null 2>&1; then
     echo "[phase-demo] NexScheduler healthy after ${i}s"
@@ -64,16 +64,29 @@ for i in $(seq 1 60); do
   sleep 1
 done
 
+# Start ONE shared local Ray head across all 8 NPUs; each job connects to it in
+# its own Ray namespace so placement groups partition the 8 NPUs cleanly (4+4)
+# without two local ray.init() calls racing on the same dashboard/GCS ports or
+# double-booking physical NPUs.
+ray stop --force >/dev/null 2>&1 || true
+RAY_PORT="${RAY_PORT:-6399}"
+echo "[phase-demo] Starting shared Ray head on :${RAY_PORT} (8 NPUs)"
+ray start --head --port="${RAY_PORT}" --include-dashboard=false --num-cpus=32 >/dev/null
+
+cleanup() {
+  echo "[phase-demo] Stopping NexScheduler (pid=${SCHED_PID}) and shared Ray"
+  kill "${SCHED_PID}" 2>/dev/null || true
+  wait "${SCHED_PID}" 2>/dev/null || true
+  ray stop --force >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
 launch_job() {
   local job_id="$1"
-  local cards="$2"
-  local ray_temp="/tmp/ray_${job_id}_$$"
-  mkdir -p "${ray_temp}"
-  echo "[phase-demo] Launching ${job_id} on ASCEND_RT_VISIBLE_DEVICES=${cards} (steps=${STEPS})"
+  echo "[phase-demo] Launching ${job_id} on shared Ray :${RAY_PORT} (4 NPUs, steps=${STEPS})"
   (
     cd "${VERL_DIR}"
-    ASCEND_RT_VISIBLE_DEVICES="${cards}" \
-    RAY_TMPDIR="${ray_temp}" \
+    RAY_ADDRESS="127.0.0.1:${RAY_PORT}" \
     NEXSCHEDULER_URL="http://127.0.0.1:${SCHED_PORT}" \
     NEXSCHEDULER_JOB_ID="${job_id}" \
     NEXSCHEDULER_PHASE_GPUS=4 \
@@ -81,6 +94,8 @@ launch_job() {
     PYTHONPATH="${VERL_DIR}:${PYTHONPATH:-}" \
     python3 -m verl.trainer.main_ppo \
       trainer.v1.trainer_mode=nexscheduler_sync \
+      +ray_kwargs.ray_init.address="127.0.0.1:${RAY_PORT}" \
+      +ray_kwargs.ray_init.namespace="${job_id}" \
       algorithm.adv_estimator=grpo \
       algorithm.use_kl_in_reward=False \
       data.train_files="${TRAIN_FILE}" \
@@ -122,15 +137,14 @@ launch_job() {
       trainer.save_freq=-1 \
       trainer.test_freq=-1 \
       trainer.total_epochs=1 \
-      trainer.total_training_steps="${STEPS}" \
-      ray_kwargs.ray_init.num_cpus=16
+      trainer.total_training_steps="${STEPS}"
   ) > "${OUT_DIR}/${job_id}.log" 2>&1 &
   eval "${job_id//-/_}_PID=$!"
 }
 
-launch_job "job-a" "0,1,2,3"
+launch_job "job-a"
 sleep 3
-launch_job "job-b" "4,5,6,7"
+launch_job "job-b"
 
 RC_A=0
 RC_B=0
