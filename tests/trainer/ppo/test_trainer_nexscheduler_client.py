@@ -38,12 +38,14 @@ def _load_phase_client_class():
         "verl.trainer.ppo": types.ModuleType("verl.trainer.ppo"),
         "verl.trainer.ppo.v1": types.ModuleType("verl.trainer.ppo.v1"),
         "verl.trainer.ppo.v1.trainer_base": types.ModuleType("verl.trainer.ppo.v1.trainer_base"),
+        "verl.trainer.ppo.v1.trainer_separate_async": types.ModuleType("verl.trainer.ppo.v1.trainer_separate_async"),
         "verl.trainer.ppo.v1.trainer_sync": types.ModuleType("verl.trainer.ppo.v1.trainer_sync"),
         "verl.utils": types.ModuleType("verl.utils"),
         "verl.utils.debug": types.ModuleType("verl.utils.debug"),
     }
     stubs["verl.trainer.ppo.v1.trainer_base"].KVBatchMeta = object
     stubs["verl.trainer.ppo.v1.trainer_base"].register_trainer = lambda name: (lambda cls: cls)
+    stubs["verl.trainer.ppo.v1.trainer_separate_async"].PPOTrainerSeparateAsync = type("PPOTrainerSeparateAsync", (), {})
     stubs["verl.trainer.ppo.v1.trainer_sync"].PPOTrainerSync = type("PPOTrainerSync", (), {})
     stubs["verl.utils.debug"].marked_timer = MagicMock()
 
