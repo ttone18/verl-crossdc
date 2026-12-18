@@ -275,8 +275,18 @@ class Worker(WorkerHelper):
             # environment variable for each actor, unless
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
+            # When the Ray node itself was started with a subset of devices
+            # (e.g. ASCEND_RT_VISIBLE_DEVICES=4,5,6,7), Ray reports the
+            # physical IDs ("4".."7") from get_accelerator_ids(), whereas
+            # torch_npu.set_device() expects a logical index in [0, len(visible)).
             device_name = get_resource_name()
             local_rank = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
+            vis_key = get_visible_devices_keyword().upper()
+            vis_raw = os.environ.get(vis_key, "")
+            if vis_raw:
+                vis_list = [d.strip() for d in vis_raw.split(",") if d.strip()]
+                if str(local_rank) in vis_list:
+                    local_rank = str(vis_list.index(str(local_rank)))
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 

@@ -35,12 +35,17 @@ export RAY_AUTH_MODE=disabled
 echo "[phase-demo] OUT_DIR=${OUT_DIR}"
 echo "[phase-demo] Starting NexScheduler on :${SCHED_PORT} (pool=${POOL_GPUS} GPUs, switch_cost_weight=${SWITCH_COST_WEIGHT})"
 
+# Clean up any leftover NexScheduler from a prior run on this port before starting.
+pkill -f "src\.api\.api_server.*--port ${SCHED_PORT}" 2>/dev/null || true
+sleep 1
+
 (
   cd "${SCHED_DIR}"
-  NEXSCHEDULER_USE_SHAREGROUP=1 \
-  NEXSCHEDULER_PHASE_POOL_GPUS="${POOL_GPUS}" \
-  NEXSCHEDULER_HRRS_SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT}" \
-  python3 -m src.api.api_server --host 127.0.0.1 --port "${SCHED_PORT}" --log-level INFO
+  exec env \
+    NEXSCHEDULER_USE_SHAREGROUP=1 \
+    NEXSCHEDULER_PHASE_POOL_GPUS="${POOL_GPUS}" \
+    NEXSCHEDULER_HRRS_SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT}" \
+    python3 -m src.api.api_server --host 127.0.0.1 --port "${SCHED_PORT}" --log-level INFO
 ) > "${OUT_DIR}/scheduler.log" 2>&1 &
 SCHED_PID=$!
 
@@ -98,6 +103,7 @@ launch_job() {
     ASCEND_RT_VISIBLE_DEVICES="${cards}" \
     RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 \
     RAY_ADDRESS="127.0.0.1:${ray_port}" \
+    VERL_RAY_JOB_ID="${job_id}-$$" \
     NEXSCHEDULER_URL="http://127.0.0.1:${SCHED_PORT}" \
     NEXSCHEDULER_JOB_ID="${job_id}" \
     NEXSCHEDULER_PHASE_GPUS=4 \
