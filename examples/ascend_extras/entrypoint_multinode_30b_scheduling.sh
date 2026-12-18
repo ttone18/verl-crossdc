@@ -354,6 +354,23 @@ echo "[multinode-30b] resolved IPs: self=${MY_IP} headA=${HEAD_A_IP} headB=${HEA
 # ------------------------------------------------------------------ #
 # Worker nodes and head Ray services
 # ------------------------------------------------------------------ #
+# Change to VERL_DIR BEFORE `ray start` so Ray daemons and spawned actors do not
+# inherit `/` as cwd (a namespace dir like `/vllm` shadows site-packages `vllm`
+# and breaks `from vllm import LLM` with "unknown location").
+cd "${VERL_DIR}"
+python3 - <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.find_spec("vllm")
+if spec is None or spec.origin is None:
+    print(
+        f"[multinode-30b][FATAL] vllm resolved to invalid/namespace package: "
+        f"spec={spec!r} cwd={os.getcwd()!r} sys.path={sys.path!r}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(f"[multinode-30b] vllm check ok: origin={spec.origin} cwd={os.getcwd()}")
+PY
+RAY_ENV=(env "PYTHONPATH=${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}")
 ray stop --force >/dev/null 2>&1 || true
 TRAIN_RES_JSON="{\"${TRAIN_NODE_RES}\": ${NPUS_PER_NODE}}"
 ROLLOUT_RES_JSON="{\"${ROLLOUT_NODE_RES}\": ${NPUS_PER_NODE}}"
@@ -369,11 +386,11 @@ if [[ "${MY_ROLE}" == "shared:worker" ]]; then
   echo "[multinode-30b] Joining BOTH Ray-A (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B (${HEAD_B_IP}:${RAY_PORT_B}) as shared train worker ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --node-manager-port=6411 --object-manager-port=6421 \
+  "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
   WPID_A=$!
-  ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --node-manager-port=6412 --object-manager-port=6422 \
+  "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
   WPID_B=$!
@@ -385,7 +402,7 @@ if [[ "${MY_ROLE}" == "A:rollout" ]]; then
   mkdir -p "${RAY_TMP_A}"
   echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} (rollout node) ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
-  ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_A}" \
+  "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_A}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
   exit 0
 fi
@@ -394,7 +411,7 @@ if [[ "${MY_ROLE}" == "B:rollout" ]]; then
   mkdir -p "${RAY_TMP_B}"
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} (rollout node) ..."
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
+  "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
   exit 0
 fi
@@ -402,20 +419,20 @@ fi
 if [[ "${MY_ROLE}" == "A:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
-  ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
+  "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} ..."
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
+  "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:head" ]]; then
   echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_IP}:${RAY_PORT_B} ..."
-  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
@@ -426,15 +443,15 @@ fi
 mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
 if [[ "${MY_ROLE}" == "shared:head" ]]; then
   echo "[multinode-30b] Starting Ray-A head (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) on shared train head ${MY_IP} ..."
-  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
-  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
 else
   echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_IP}:${RAY_PORT_A} ..."
-  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
 fi
