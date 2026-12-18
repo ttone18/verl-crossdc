@@ -8,6 +8,11 @@ MODEL_PATH=${MODEL_PATH:-Qwen/Qwen3-30B-A3B}
 NNODES=${NNODES:-1}
 NGPUS_PER_NODE=${NGPUS_PER_NODE:-8}
 
+# Optional: connect to an already-running Ray cluster (multi-node / multi-job shared
+# cluster). When set, main_ppo passes it through ray.init(address=...) instead of
+# starting a fresh local Ray instance. Must be reachable from every node that runs this.
+RAY_ADDRESS=${RAY_ADDRESS:-null}
+
 train_batch_size=${TRAIN_BATCH_SIZE:-512}
 ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE:-128}
 max_prompt_length=${MAX_PROMPT_LENGTH:-2048}
@@ -99,6 +104,7 @@ TRAINER=(
 )
 
 EXTRA=(
+    ray_kwargs.ray_init.address="${RAY_ADDRESS}"
 )
 
 ########################### launch ###########################

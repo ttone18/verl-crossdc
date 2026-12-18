@@ -514,6 +514,12 @@ ray_kwargs:
     # Number of CPUs for Ray. Use a fixed number instead of null when using SLURM.
     num_cpus: null
 
+    # Address of an already-running Ray cluster to connect to (null = start local).
+    address: null
+
+    # Ray namespace to isolate concurrent verl jobs on the same cluster (null = default).
+    namespace: null
+
     # Ray runtime_env, merged on top of verl's defaults and passed to ray.init.
     runtime_env:
 
