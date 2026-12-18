@@ -48,9 +48,11 @@ set -euo pipefail
 VERL_DIR="${VERL_DIR:-/root/work/wxt/verl-crossdc}"
 SCHED_DIR="${SCHED_DIR:-/root/work/wxt/nexscheduler-crossdc}"
 MODEL_BASE="${MODEL_BASE:-/root/work}"
+DATA_BASE="${DATA_BASE:-/root/work/JinLiangyao}"
 MODEL_PATH="${MODEL_PATH:-${MODEL_BASE}/models/Qwen3-30B-A3B}"
 
-# Datasets: asymmetric workload (Job A = DAPO-Math-17k long-tail, Job B = GSM8K/light math)
+# Datasets: default to homogeneous DAPO-Math-17k for TaaS §6.2; set HOMOGENEOUS_WORKLOAD=0
+# for asymmetric workload (Job A = DAPO-Math-17k long-tail, Job B = GSM8K/light math).
 # Note on reward scales:
 #   - train-00000-of-00001.parquet uses reward in {-1, 1} (matches math_dapo.py default).
 #   - train-math-verify.parquet uses reward in {0, 1}; override TRAIN_FILE_A if desired
@@ -59,11 +61,28 @@ USER_TRAIN_FILE_B="${TRAIN_FILE_B:-}"
 USER_VAL_FILE_B="${VAL_FILE_B:-}"
 USER_MAX_RESP_B="${MAX_RESP_B:-}"
 USER_ROLLOUT_N_B="${ROLLOUT_N_B:-}"
-TRAIN_FILE_A="${TRAIN_FILE_A:-${MODEL_BASE}/datas/DAPO-Math-17k-Processed/processed/train-00000-of-00001.parquet}"
-VAL_FILE_A="${VAL_FILE_A:-${MODEL_BASE}/datas/M2PO-main/data/math500/test.parquet}"
-# Fallback dataset check (in case DAPO-Math-17k is absent on some host)
-if [[ ! -e "${TRAIN_FILE_A}" && -e "${MODEL_BASE}/data/math/train.parquet" ]]; then
-  TRAIN_FILE_A="${MODEL_BASE}/data/math/train.parquet"
+TRAIN_FILE_A="${TRAIN_FILE_A:-${DATA_BASE}/datas/DAPO-Math-17k-Processed/processed/train-00000-of-00001.parquet}"
+VAL_FILE_A="${VAL_FILE_A:-${DATA_BASE}/datas/M2PO-main/data/math500/test.parquet}"
+# Fallback dataset checks if DATA_BASE path is absent on some host
+if [[ ! -e "${TRAIN_FILE_A}" ]]; then
+  for _cand in \
+    "${MODEL_BASE}/datas/DAPO-Math-17k-Processed/processed/train-00000-of-00001.parquet" \
+    "${MODEL_BASE}/data/math/train.parquet"; do
+    if [[ -e "${_cand}" ]]; then
+      TRAIN_FILE_A="${_cand}"
+      break
+    fi
+  done
+fi
+if [[ ! -e "${VAL_FILE_A}" ]]; then
+  for _cand in \
+    "${MODEL_BASE}/datas/M2PO-main/data/math500/test.parquet" \
+    "${MODEL_BASE}/data/gsm8k_test_verl.parquet"; do
+    if [[ -e "${_cand}" ]]; then
+      VAL_FILE_A="${_cand}"
+      break
+    fi
+  done
 fi
 
 # Experiment & scheduling knobs
@@ -286,15 +305,28 @@ RAY_TMP_A="/tmp/ra_$$"
 RAY_TMP_B="/tmp/rb_$$"
 MY_ROLE="$(ROLE_FOR_NODE "${NODE_INDEX}")"
 
-# Only the orchestrator node creates OUT_DIR on the shared filesystem.
+# Only the orchestrator node creates OUT_DIR and preflight-checks dataset paths.
 if [[ "${MY_ROLE}" == "shared:head" || "${MY_ROLE}" == "A:head" ]]; then
   mkdir -p "${OUT_DIR}"
+  for _path_spec in \
+    "TRAIN_FILE_A:${TRAIN_FILE_A}" \
+    "VAL_FILE_A:${VAL_FILE_A}" \
+    "TRAIN_FILE_B:${TRAIN_FILE_B}" \
+    "VAL_FILE_B:${VAL_FILE_B}"; do
+    _name="${_path_spec%%:*}"
+    _path="${_path_spec#*:}"
+    if [[ ! -e "${_path}" ]]; then
+      echo "[multinode-30b][FATAL] Missing ${_name}: ${_path}" >&2
+      exit 1
+    fi
+  done
 fi
 
 echo "[multinode-30b] host=${HOST} idx=${NODE_INDEX}/${TOTAL_NODES} (RANK=${NODE_RANK_GLOBAL}) role=${MY_ROLE} mode=${EXP_MODE} shared_pool=${SHARED_TRAIN_POOL} policy=${SCHED_POLICY}"
 echo "[multinode-30b] nodes=${NODES[*]} needed=${NEEDED_NODES} homo=${HOMOGENEOUS_WORKLOAD}"
 echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${RAY_PORT_A} headB=${HEAD_B_HOST}:${RAY_PORT_B} OUT_DIR=${OUT_DIR}"
 echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} sync_holds_train=${SYNC_HOLDS_TRAIN} offload_policy=${OFFLOAD_POLICY} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B} nA=${ROLLOUT_N_A} nB=${ROLLOUT_N_B}"
+echo "[multinode-30b] data: trainA=${TRAIN_FILE_A} valA=${VAL_FILE_A} trainB=${TRAIN_FILE_B} valB=${VAL_FILE_B}"
 
 wait_for_tcp_port() {
   local host="$1" port="$2" timeout="${3:-600}" waited=0
