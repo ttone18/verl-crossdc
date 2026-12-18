@@ -119,6 +119,76 @@ def test_sender_accepts_strided_tensor(monkeypatch):
     assert torch.equal(recovered, weight)
 
 
+def test_direct_send_large_weight_stages_cpu_tensor_to_device(monkeypatch):
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+
+    events = []
+
+    class _FakeAccDevice:
+        def synchronize(self):
+            events.append("sync")
+
+        def ipc_collect(self):
+            events.append("ipc_collect")
+
+    class _FakeStagedTensor:
+        def __init__(self, shape, dtype, device_str):
+            self.shape = shape
+            self.dtype = dtype
+            self.device = type("_Dev", (), {"type": device_str.split(":")[0]})()
+            self.device_str = device_str
+
+    class _FakeCPUTensor:
+        def __init__(self):
+            self.shape = torch.Size([4, 4])
+            self.dtype = torch.bfloat16
+            self.nbytes = 2 << 20  # 2 MiB > 1 MiB bucket
+            self.device = torch.device("cpu")
+
+        def element_size(self):
+            return 2
+
+        def contiguous(self):
+            return self
+
+        def to(self, device, non_blocking=False):
+            events.append(("to", device, non_blocking))
+            return _FakeStagedTensor(self.shape, self.dtype, device)
+
+    reduced_args = []
+
+    def _fake_reduce_tensor(t):
+        reduced_args.append(t)
+        return ("fake_rebuild", (t.device_str,))
+
+    socket = _FakeSocket()
+    sender = bucketed_weight_transfer.BucketedWeightSender(
+        zmq_handle="ipc:///tmp/test-bwt-unused.sock",
+        bucket_size_mb=1,
+        use_shm=False,
+    )
+
+    monkeypatch.setattr(sender, "_init_socket", lambda: setattr(sender, "socket", socket))
+    monkeypatch.setattr(sender, "_init_buffer", lambda: setattr(sender, "buffer", torch.empty(1, dtype=torch.uint8)))
+    monkeypatch.setattr(sender, "_cleanup", lambda: None)
+    monkeypatch.setattr(bucketed_weight_transfer, "get_device_name", lambda: "npu")
+    monkeypatch.setattr(bucketed_weight_transfer, "get_device_id", lambda: 3)
+    monkeypatch.setattr(bucketed_weight_transfer, "get_torch_device", lambda: _FakeAccDevice())
+    monkeypatch.setattr(bucketed_weight_transfer, "is_support_ipc", lambda: True)
+    monkeypatch.setattr(bucketed_weight_transfer, "reduce_tensor", _fake_reduce_tensor)
+
+    asyncio.run(sender.async_send_weights(iter([("model.embed_tokens.weight", _FakeCPUTensor())])))
+
+    assert events[:2] == [("to", "npu:3", False), "sync"]
+    assert "ipc_collect" in events
+    assert len(reduced_args) == 1
+    assert reduced_args[0].device_str == "npu:3"
+    assert len(socket.messages) == 2
+    assert socket.messages[0]["is_last"] is False
+    assert socket.messages[0]["bucket_meta"]["model.embed_tokens.weight"]["handle"] == ("fake_rebuild", ("npu:3",))
+    assert socket.messages[1] == {"bucket_meta": {}, "is_last": True}
+
+
 # ---------------------------------------------------------------------------
 # Process entry points (must be module-level for pickling with spawn)
 # ---------------------------------------------------------------------------

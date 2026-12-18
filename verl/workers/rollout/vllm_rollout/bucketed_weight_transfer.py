@@ -224,6 +224,15 @@ class BucketedWeightSender:
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
         # TODO: support fallback to shared memory
+        # Device IPC handles (rebuild_ipc) require a tensor resident on the local
+        # accelerator device; CPU tensors (e.g. from crossdc_http) must be staged
+        # onto the device first and kept alive until the receiver acks.
+        target_device_type = get_device_name()
+        staged = False
+        if weight.device.type != target_device_type:
+            weight = weight.contiguous().to(device=f"{target_device_type}:{get_device_id()}", non_blocking=False)
+            staged = True
+        get_torch_device().synchronize()
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {
@@ -235,6 +244,10 @@ class BucketedWeightSender:
         }
         self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
         self.socket.recv()
+        if staged:
+            del weight
+            if is_support_ipc():
+                get_torch_device().ipc_collect()
 
 
 class BucketedWeightReceiver:

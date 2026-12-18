@@ -276,6 +276,54 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
                     for e in actors + rollouts:
                         e.close()
 
+    def test_receiver_stalled_consumer_does_not_false_ack_retries(self):
+        import json
+
+        mod, _ = _load_crossdc_engine_module()
+        recv = mod._BucketHTTPReceiver(
+            bind_ip="127.0.0.1",
+            max_queue_items=2,
+            http_timeout=0.5,
+            max_retries=1,
+        )
+        try:
+            def _hdr(seq: int) -> str:
+                return json.dumps({"step": 1, "seq": seq, "is_last": False, "codec": "raw", "bucket_meta": []})
+
+            # Fill the queue (maxsize=2) without draining.
+            for seq in (0, 1):
+                mod._post_bucket_with_retry(
+                    recv.url, _hdr(seq), b"abc", timeout=2.0, max_retries=1, retry_backoff=0.05
+                )
+            self.assertEqual(recv.queue.qsize(), 2)
+
+            # Next bucket must fail with HTTP 500 when consumer is stalled, AND a retry
+            # must keep failing instead of returning a false 200 duplicate.
+            for _ in range(2):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod._post_bucket_with_retry(
+                        recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05
+                    )
+                self.assertIn("HTTP 500", str(ctx.exception))
+
+            # Once consumer drains a slot, retrying seq=2 succeeds and enqueues exactly once.
+            first = recv.queue.get_nowait()
+            self.assertEqual(first.seq, 0)
+            mod._post_bucket_with_retry(
+                recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05
+            )
+            self.assertEqual(recv.queue.qsize(), 2)
+
+            # Post-commit duplicate returns 200 without duplicating the queue entry.
+            mod._post_bucket_with_retry(
+                recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05
+            )
+            self.assertEqual(recv.queue.qsize(), 2)
+            seqs = [recv.queue.get_nowait().seq, recv.queue.get_nowait().seq]
+            self.assertEqual(seqs, [1, 2])
+        finally:
+            recv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

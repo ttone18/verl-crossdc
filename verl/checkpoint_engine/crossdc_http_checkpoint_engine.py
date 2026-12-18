@@ -250,9 +250,11 @@ class _BucketHTTPReceiver:
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff
         self._forward_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.forward_peers) or 1)))
-        self._seen_seqs: set[int] = set()
+        self._committed_seqs: set[int] = set()
+        self._enqueued_seqs: set[int] = set()
+        self._in_flight_seqs: set[int] = set()
         self._seq_lock = threading.Lock()
-        self._step_id = 0
+        self._step_id: int | None = None
         self._closed = False
 
         receiver = self
@@ -263,6 +265,14 @@ class _BucketHTTPReceiver:
             def log_message(self, fmt: str, *args: Any) -> None:  # noqa: ARG002
                 return
 
+            def _send_json(self, status: int, payload_obj: dict[str, Any]) -> None:
+                body = json.dumps(payload_obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_POST(self) -> None:  # noqa: N802
                 self.close_connection = True
                 if self.path != "/bucket":
@@ -270,6 +280,9 @@ class _BucketHTTPReceiver:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                seq: int | None = None
+                step_id: int | None = None
+                marked_in_flight = False
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     raw = self.rfile.read(length) if length > 0 else b""
@@ -284,52 +297,74 @@ class _BucketHTTPReceiver:
                     with receiver._seq_lock:
                         if step_id != receiver._step_id:
                             receiver._step_id = step_id
-                            receiver._seen_seqs.clear()
-                        duplicate = seq in receiver._seen_seqs
-                        receiver._seen_seqs.add(seq)
+                            receiver._committed_seqs.clear()
+                            receiver._enqueued_seqs.clear()
+                            receiver._in_flight_seqs.clear()
+                        if seq in receiver._committed_seqs:
+                            self._send_json(200, {"ok": True, "duplicate": True})
+                            return
+                        if seq in receiver._in_flight_seqs:
+                            self._send_json(503, {"ok": False, "error": f"seq {seq} already in flight"})
+                            return
+                        receiver._in_flight_seqs.add(seq)
+                        marked_in_flight = True
+                        already_enqueued = seq in receiver._enqueued_seqs
 
-                    if not duplicate:
-                        # Cut-through intra-DC relay to downstream peers BEFORE/WITH local enqueue.
-                        futs = []
-                        if receiver.forward_peers:
-                            for peer_url in receiver.forward_peers:
-                                futs.append(
-                                    receiver._forward_pool.submit(
-                                        _post_bucket_with_retry,
-                                        peer_url,
-                                        hdr_str,
-                                        raw,
-                                        timeout=receiver.http_timeout,
-                                        max_retries=receiver.max_retries,
-                                        retry_backoff=receiver.retry_backoff,
-                                        limiter=None,  # intra-DC link is not WAN-throttled
-                                    )
+                    # Cut-through intra-DC relay to downstream peers BEFORE/WITH local enqueue.
+                    futs = []
+                    if receiver.forward_peers:
+                        for peer_url in receiver.forward_peers:
+                            futs.append(
+                                receiver._forward_pool.submit(
+                                    _post_bucket_with_retry,
+                                    peer_url,
+                                    hdr_str,
+                                    raw,
+                                    timeout=receiver.http_timeout,
+                                    max_retries=receiver.max_retries,
+                                    retry_backoff=receiver.retry_backoff,
+                                    limiter=None,  # intra-DC link is not WAN-throttled
                                 )
-                        receiver.queue.put(
+                            )
+                    if not already_enqueued:
+                        put_timeout = max(0.2, receiver.http_timeout * 0.8)
+                        receiver._put_item_with_timeout(
                             _BucketItem(
                                 seq=seq,
                                 is_last=is_last,
                                 codec=codec,
                                 bucket_meta=meta,
                                 raw_bytes=raw,
-                            )
+                            ),
+                            timeout=put_timeout,
                         )
-                        for fut in futs:
-                            fut.result()
+                        with receiver._seq_lock:
+                            if receiver._step_id == step_id:
+                                receiver._enqueued_seqs.add(seq)
+                    for fut in futs:
+                        fut.result()
 
-                    body = b'{"ok":true}'
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    with receiver._seq_lock:
+                        if receiver._step_id == step_id:
+                            receiver._committed_seqs.add(seq)
+
+                    self._send_json(200, {"ok": True})
                 except Exception as exc:  # noqa: BLE001
-                    err = json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
-                    self.send_response(500)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err)))
-                    self.end_headers()
-                    self.wfile.write(err)
+                    logger.warning(
+                        "[crossdc_http] receiver do_POST failed (step=%s seq=%s): %r",
+                        step_id,
+                        seq,
+                        exc,
+                    )
+                    try:
+                        self._send_json(500, {"ok": False, "error": repr(exc)})
+                    except Exception:
+                        pass
+                finally:
+                    if marked_in_flight and seq is not None:
+                        with receiver._seq_lock:
+                            if receiver._step_id == step_id:
+                                receiver._in_flight_seqs.discard(seq)
 
         class _ReusableHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True
@@ -344,6 +379,23 @@ class _BucketHTTPReceiver:
     def url(self) -> str:
         ip = f"[{self.bind_ip}]" if ":" in self.bind_ip else self.bind_ip
         return f"http://{ip}:{self.port}/bucket"
+
+    def _put_item_with_timeout(self, item: _BucketItem, *, timeout: float) -> None:
+        """Enqueue a bucket with bounded backpressure so stalled consumers fail fast."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            if self._closed:
+                raise RuntimeError("[crossdc_http] receiver closed while enqueuing bucket")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"[crossdc_http] receiver queue full for {timeout:.1f}s while enqueuing seq={item.seq}"
+                )
+            try:
+                self.queue.put(item, timeout=min(0.2, remaining))
+                return
+            except queue.Full:
+                continue
 
     def set_forward_peers(self, peers: list[str]) -> None:
         self.forward_peers = list(peers)
