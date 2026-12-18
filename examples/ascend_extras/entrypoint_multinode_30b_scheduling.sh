@@ -15,13 +15,13 @@
 #
 #   EXP_MODE:
 #     - "shared" (Ours, default):
-#         Two (or NUM_JOBS) concurrent disaggregated jobs sharing the training
-#         pool & WAN link slot via NexScheduler PhaseCoordinator:
-#           * Job A (heavy math, DAPO-Math-17k, long response=2048, n=8)
-#           * Job B (light/medium math, GSM8K or math500, response=1024, n=4)
+#         Two concurrent disaggregated jobs sharing the training pool & WAN link
+#         slot via NexScheduler PhaseCoordinator:
+#           * Job A (heavy math, DAPO-Math-17k, max_resp=4096, n=8)
+#           * Job B (light/medium math, GSM8K, max_resp=2048, n=4)
 #         Each job has its own standalone rollout Ray cluster (disjoint worker
-#         nodes or colocated GPUs) and competes on NexScheduler's `train` + `wan`
-#         pools under `SCHED_POLICY` (hrrs | fcfs | srpt).
+#         nodes) and competes on NexScheduler's `train` + `wan` pools under
+#         `SCHED_POLICY` (hrrs | fcfs | srpt).
 #     - "split_exclusive" (TaaS §6.2 Split-Async baseline):
 #         Each job exclusively occupies its own dedicated Ray cluster + nodes,
 #         no cross-job training pool sharing (NEXSCHEDULER_URL unset).
@@ -32,20 +32,19 @@
 #     Starts `ray start --address=...` joining the assigned Ray head for its
 #     job/cluster and blocks until the head finishes (or Ray stops).
 #
-# Recommended 4-node (32 x 910B) default allocation for two 30B jobs:
-#   - Node 0 (master, RANK=0): NexScheduler + Ray-A head (trainer 8 cards for Job A)
-#   - Node 1 (worker, RANK=1): Ray-B head (trainer 8 cards for Job B)
-#   - Node 2 (worker, RANK=2): Ray-A worker (standalone vLLM rollout 8 cards for Job A)
-#   - Node 3 (worker, RANK=3): Ray-B worker (standalone vLLM rollout 8 cards for Job B)
-#   Logical `train` pool is configured to `TRAIN_POOL_GPUS=8` (16 cards requested
-#   by 2 jobs -> true 2:1 Phase-level contention on `train` + `wan: 1` serialization)
-#   so we can directly benchmark `hrrs` vs `fcfs` vs `srpt` vs `job_serial` vs
-#   `split_exclusive` on identical 4-node Qwen3-30B-A3B hardware!
+# Default 6-node (48 x 910B) topology (2 train + 1 rollout per job):
+#   - RANK 0,1 = Job A train (16 cards, head-A=0 + NexScheduler on 0)
+#   - RANK 2,3 = Job B train (16 cards, head-B=2)
+#   - RANK 4   = Job A standalone vLLM rollout (8 cards)
+#   - RANK 5   = Job B standalone vLLM rollout (8 cards)
+#   Default logical pool: TRAIN_POOL_GPUS=16 (2:1 contention), WAN_POOL_SLOTS=1.
+#   Set TRAIN_POOL_GPUS=32 to let both 16-card trainers run concurrently and
+#   isolate `wan=1` contention.
 #
-# Recommended 6-node (48 x 910B) topology (if 6 nodes allocated):
-#   RANK 0,1 = Job A train (16 cards); RANK 2 = Job A rollout (8 cards);
-#   RANK 3,4 = Job B train (16 cards); RANK 5 = Job B rollout (8 cards);
-#   with TRAIN_POOL_GPUS=16, WAN_POOL_SLOTS=1.
+# Optional 4-node (32 x 910B) topology (set TRAIN_NODES_PER_JOB=1):
+#   - RANK 0 = Job A train (8 cards, head-A + NexScheduler), RANK 1 = Job B train (8 cards, head-B)
+#   - RANK 2 = Job A rollout (8 cards), RANK 3 = Job B rollout (8 cards)
+#   with TRAIN_POOL_GPUS=8, WAN_POOL_SLOTS=1.
 
 set -euo pipefail
 
@@ -79,16 +78,29 @@ ENABLE_DELTA="${ENABLE_DELTA:-False}"
 DELTA_CODEC="${DELTA_CODEC:-overwrite_zlib}"
 BW_MBPS="${BW_MBPS:-0.0}"
 
-# 4-node default: 1 node train + 1 node rollout per job (override for 6-node: 2+1 per job)
-TRAIN_NODES_PER_JOB="${TRAIN_NODES_PER_JOB:-1}"
+# 6-node default (2 train + 1 rollout per job = 16 train + 8 rollout per job, 48 NPUs)
+# so Qwen3-30B-A3B has comfortable FSDP2 HBM headroom on 61GB 910B cards.
+# Override TRAIN_NODES_PER_JOB=1 for a 4-node (32-NPU) run.
+TRAIN_NODES_PER_JOB="${TRAIN_NODES_PER_JOB:-2}"
 ROLLOUT_NODES_PER_JOB="${ROLLOUT_NODES_PER_JOB:-1}"
 TRAIN_POOL_GPUS="${TRAIN_POOL_GPUS:-$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))}"
 WAN_POOL_SLOTS="${WAN_POOL_SLOTS:-1}"
 
-# Response lengths (asymmetric A vs B to create realistic Phase bubbles)
-MAX_PROMPT_LEN="${MAX_PROMPT_LEN:-1024}"
-MAX_RESP_A="${MAX_RESP_A:-2048}"
-MAX_RESP_B="${MAX_RESP_B:-1024}"
+# Response lengths & thinking mode:
+#   Qwen3-30B-A3B defaults to thinking mode (<think>...</think> often uses 1k-8k+
+#   tokens on DAPO math). math_dapo.py and gsm8k.py only inspect the trailing 300
+#   chars for the final answer (`\boxed{...}` / `#### ...`), so truncating
+#   mid-thinking yields -1 (math_dapo) or 0 (gsm8k) reward.
+#   Default ENABLE_THINKING=False avoids runaway thinking truncation while keeping
+#   fast scheduling runs (MAX_RESP_A=4096, MAX_RESP_B=2048).
+#   If running thinking mode, override with:
+#     ENABLE_THINKING=True MAX_RESP_A=8192 MAX_RESP_B=4096
+#   (matches official run_qwen3_30b_a3b_megatron.sh / sapo_trainer 30B defaults;
+#   still monitor `response_length/clip_ratio` in logs/TensorBoard).
+ENABLE_THINKING="${ENABLE_THINKING:-False}"
+MAX_PROMPT_LEN="${MAX_PROMPT_LEN:-2048}"
+MAX_RESP_A="${MAX_RESP_A:-4096}"
+MAX_RESP_B="${MAX_RESP_B:-2048}"
 ROLLOUT_N_A="${ROLLOUT_N_A:-8}"
 ROLLOUT_N_B="${ROLLOUT_N_B:-4}"
 ROLLOUT_TP="${ROLLOUT_TP:-4}"
@@ -187,6 +199,7 @@ MY_ROLE="$(ROLE_FOR_NODE "${NODE_RANK_GLOBAL}")"
 echo "[multinode-30b] host=${HOST} RANK=${NODE_RANK_GLOBAL}/${TOTAL_NODES} role=${MY_ROLE} mode=${EXP_MODE} policy=${SCHED_POLICY}"
 echo "[multinode-30b] nodes=${NODES[*]}"
 echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${RAY_PORT_A} headB=${HEAD_B_HOST}:${RAY_PORT_B} OUT_DIR=${OUT_DIR}"
+echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B}"
 
 wait_for_tcp_port() {
   local host="$1" port="$2" timeout="${3:-600}" waited=0
@@ -357,6 +370,8 @@ run_job() {
       actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP}" \
       actor_rollout_ref.rollout.gpu_memory_utilization=0.6 \
       actor_rollout_ref.rollout.n="${rollout_n}" \
+      actor_rollout_ref.rollout.enable_chunked_prefill=True \
+      actor_rollout_ref.rollout.max_num_batched_tokens=32768 \
       actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=4 \
       actor_rollout_ref.rollout.checkpoint_engine.backend=crossdc_http \
       actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes="${BUCKET_MB}" \
@@ -373,12 +388,18 @@ run_job() {
       data.train_batch_size="${bsz}" \
       data.max_prompt_length="${MAX_PROMPT_LEN}" \
       data.max_response_length="${max_resp}" \
+      +data.apply_chat_template_kwargs.enable_thinking="${ENABLE_THINKING}" \
       data.filter_overlong_prompts=True \
       data.truncation='error' \
       actor_rollout_ref.model.path="${MODEL_PATH}" \
       actor_rollout_ref.model.use_remove_padding=True \
       actor_rollout_ref.model.enable_gradient_checkpointing=True \
       actor_rollout_ref.actor.strategy=fsdp2 \
+      actor_rollout_ref.actor.use_torch_compile=False \
+      actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16 \
+      +actor_rollout_ref.actor.fsdp_config.mixed_precision.param_dtype=bf16 \
+      +actor_rollout_ref.actor.fsdp_config.mixed_precision.reduce_dtype=bf16 \
+      +actor_rollout_ref.actor.fsdp_config.mixed_precision.buffer_dtype=fp32 \
       actor_rollout_ref.actor.optim.lr=1e-6 \
       actor_rollout_ref.actor.ppo_mini_batch_size="${mini_bsz}" \
       actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu="${MICRO_BSZ}" \
@@ -390,6 +411,9 @@ run_job() {
       actor_rollout_ref.actor.entropy_coeff=0 \
       actor_rollout_ref.actor.fsdp_config.param_offload=True \
       actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
+      actor_rollout_ref.ref.strategy=fsdp2 \
+      actor_rollout_ref.ref.use_torch_compile=False \
+      actor_rollout_ref.ref.fsdp_config.model_dtype=bfloat16 \
       actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=4 \
       actor_rollout_ref.ref.fsdp_config.param_offload=True \
       trainer.v1.separate_async.parameter_sync_step="${PARAM_SYNC_STEP}" \
