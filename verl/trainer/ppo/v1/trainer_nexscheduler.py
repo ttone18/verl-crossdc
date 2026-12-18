@@ -41,6 +41,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from verl.trainer.ppo.v1.trainer_base import KVBatchMeta, register_trainer
+from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from verl.utils.debug import marked_timer
 
@@ -112,14 +113,22 @@ class NexSchedulerPhaseClient:
         )
         return res
 
-    def acquire(self, *, step: int, phase: str, gpu_count: int | None = None) -> dict[str, Any]:
+    def acquire(
+        self,
+        *,
+        step: int,
+        phase: str,
+        gpu_count: int | None = None,
+        pool: str = "default",
+    ) -> dict[str, Any]:
         gpus = self.gpu_count if gpu_count is None else int(gpu_count)
         t0 = time.monotonic()
         logger.info(
-            "[NexScheduler] job=%s step=%d phase=%s requesting %d GPUs (policy=%s)",
+            "[NexScheduler] job=%s step=%d phase=%s pool=%s requesting %d slots (policy=%s)",
             self.job_id,
             step,
             phase,
+            pool,
             gpus,
             self.policy,
         )
@@ -130,6 +139,7 @@ class NexSchedulerPhaseClient:
                 "step": int(step),
                 "phase": phase,
                 "gpu_count": gpus,
+                "pool": pool,
                 "policy": self.policy,
                 "timeout": self.request_timeout,
             },
@@ -179,10 +189,11 @@ class NexSchedulerPhaseClient:
         step: int,
         phase: str,
         gpu_count: int | None = None,
+        pool: str = "default",
         timing_raw: dict[str, float] | None = None,
     ) -> Iterator[dict[str, Any]]:
         t_req = time.monotonic()
-        grant = self.acquire(step=step, phase=phase, gpu_count=gpu_count)
+        grant = self.acquire(step=step, phase=phase, gpu_count=gpu_count, pool=pool)
         wait_s = time.monotonic() - t_req
         if timing_raw is not None:
             timing_raw[f"nexscheduler/wait_{phase}"] = timing_raw.get(f"nexscheduler/wait_{phase}", 0.0) + wait_s
@@ -336,5 +347,118 @@ class PPOTrainerNexSchedulerSync(PPOTrainerSync):
             ):
                 with marked_timer("update_weights", self.timing_raw, color="red"):
                     self.checkpoint_manager.update_weights(self.global_steps)
+        else:
+            super().on_step_end()
+
+
+@register_trainer("nexscheduler_separate_async")
+class PPOTrainerNexSchedulerSeparateAsync(PPOTrainerSeparateAsync):
+    """Cross-DC disaggregated async PPO trainer with NexScheduler multi-pool gating.
+
+    Designed for ``actor_rollout_ref.hybrid_engine=False`` + ``checkpoint_engine.backend=crossdc_http``:
+      - Standalone rollout runs asynchronously on the inference cluster/pool.
+      - ``train`` phase acquires a lease from ``NEXSCHEDULER_TRAIN_POOL`` (default ``"default"``).
+      - ``weight_sync`` phase acquires a lease from ``NEXSCHEDULER_WAN_POOL`` (default ``"default"``)
+        so multiple jobs never congest the cross-DC WAN link concurrently.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._phase_client: NexSchedulerPhaseClient | None = None
+        self._train_pool = os.environ.get("NEXSCHEDULER_TRAIN_POOL", "default").strip() or "default"
+        self._wan_pool = os.environ.get("NEXSCHEDULER_WAN_POOL", "default").strip() or "default"
+        default_gpus = int(self.config.trainer.n_gpus_per_node) * int(self.config.trainer.nnodes)
+        self._train_gpus = int(os.environ.get("NEXSCHEDULER_PHASE_GPUS", str(default_gpus)))
+        default_wan_slots = 1 if self._wan_pool != "default" else self._train_gpus
+        self._wan_slots = int(os.environ.get("NEXSCHEDULER_WAN_SLOTS", str(default_wan_slots)))
+
+        sched_url = os.environ.get("NEXSCHEDULER_URL", "").strip()
+        if sched_url:
+            job_id = os.environ.get("NEXSCHEDULER_JOB_ID") or str(self.config.trainer.experiment_name)
+            policy = os.environ.get("NEXSCHEDULER_WINDOW_POLICY", "off_policy")
+            model_hint = os.environ.get("NEXSCHEDULER_MODEL_HINT") or os.path.basename(
+                str(self.config.actor_rollout_ref.model.path).rstrip("/")
+            )
+            algo = str(self.config.algorithm.adv_estimator)
+            self._phase_client = NexSchedulerPhaseClient(
+                base_url=sched_url,
+                job_id=job_id,
+                gpu_count=self._train_gpus,
+                policy=policy,
+                model_size_hint=model_hint,
+                algo=algo,
+            )
+
+    def on_init_end(self):
+        if self._phase_client is not None:
+            self._phase_client.register_job()
+            with self._phase_client.phase_lease(
+                step=0,
+                phase="weight_sync",
+                pool=self._wan_pool,
+                gpu_count=self._wan_slots,
+            ):
+                super().on_init_end()
+        else:
+            super().on_init_end()
+
+    def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
+        # 1. Sample from async replay buffer (standalone rollout runs independently).
+        with marked_timer("gen", timing_raw, color="red"):
+            self.on_sample_begin()
+            batch, off_policy_metrics = self.replay_buffer.sample(
+                global_steps=self.global_steps,
+                partition_id="train",
+                batch_size=sample_batch_size,
+            )
+            metrics.update(off_policy_metrics)
+            batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+            self.on_sample_end()
+
+        # 2. Gate the FSDP training compute on the train pool lease.
+        def _run_train(b: KVBatchMeta) -> KVBatchMeta:
+            if self.reward_loop_manager.reward_loop_worker_handles is None:
+                with marked_timer("reward", timing_raw, color="yellow"):
+                    b = self._compute_reward_colocate(b, metrics=metrics)
+            b = self._balance_batch(b, metrics=metrics)
+            with marked_timer("old_log_prob", timing_raw, color="blue"):
+                b = self._compute_old_log_prob(b, metrics=metrics)
+            if self.use_reference_policy:
+                with marked_timer("ref", timing_raw, color="olive"):
+                    b = self._compute_ref_log_prob(b, metrics=metrics)
+            if self.use_critic:
+                with marked_timer("values", timing_raw, color="cyan"):
+                    b = self._compute_values(b, metrics=metrics)
+            with marked_timer("adv", timing_raw, color="brown"):
+                b = self._compute_advantage(b, metrics=metrics)
+            if self.use_critic:
+                with marked_timer("update_critic", timing_raw, color="pink"):
+                    b = self._update_critic(b, metrics=metrics)
+            if self.config.trainer.critic_warmup <= self.global_steps:
+                with marked_timer("update_actor", timing_raw, color="red"):
+                    b = self._update_actor(b, metrics=metrics)
+            return b
+
+        if self._phase_client is not None:
+            with self._phase_client.phase_lease(
+                step=self.global_steps,
+                phase="train",
+                pool=self._train_pool,
+                gpu_count=self._train_gpus,
+                timing_raw=timing_raw,
+            ):
+                return _run_train(batch)
+        return _run_train(batch)
+
+    def on_step_end(self):
+        if self._phase_client is not None:
+            with self._phase_client.phase_lease(
+                step=self.global_steps,
+                phase="weight_sync",
+                pool=self._wan_pool,
+                gpu_count=self._wan_slots,
+                timing_raw=self.timing_raw,
+            ):
+                super().on_step_end()
         else:
             super().on_step_end()

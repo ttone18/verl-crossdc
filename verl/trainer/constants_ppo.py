@@ -152,6 +152,9 @@ def get_ppo_ray_runtime_env(config=None):
         "NEXSCHEDULER_PHASE_GPUS",
         "NEXSCHEDULER_WINDOW_POLICY",
         "NEXSCHEDULER_MODEL_HINT",
+        "NEXSCHEDULER_TRAIN_POOL",
+        "NEXSCHEDULER_WAN_POOL",
+        "NEXSCHEDULER_WAN_SLOTS",
         "VERL_RAY_JOB_ID",
     ):
         val = os.environ.get(key)
