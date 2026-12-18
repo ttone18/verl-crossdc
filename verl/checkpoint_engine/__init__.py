@@ -82,3 +82,11 @@ try:
 except ImportError as e:
     CheckpointEngineRegistry.record_import_error("delta_checkpoint_engine", e)
     DeltaShardedCheckpointEngine = None
+
+try:
+    from .crossdc_http_checkpoint_engine import CrossDCHttpCheckpointEngine
+
+    __all__ += ["CrossDCHttpCheckpointEngine"]
+except ImportError as e:
+    CheckpointEngineRegistry.record_import_error("crossdc_http_checkpoint_engine", e)
+    CrossDCHttpCheckpointEngine = None
