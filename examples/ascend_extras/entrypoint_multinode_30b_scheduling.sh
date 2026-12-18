@@ -155,7 +155,6 @@ BUCKET_MB="${BUCKET_MB:-128}"
 
 EXP_TAG="${EXP_TAG:-qwen30b_${EXP_MODE}_${SCHED_POLICY}_$(date +%Y%m%d_%H%M%S)}"
 OUT_DIR="${OUT_DIR:-/root/work/exp/${EXP_TAG}}"
-mkdir -p "${OUT_DIR}"
 
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export RAY_AUTH_MODE=disabled
@@ -167,7 +166,8 @@ NODE_RANK_GLOBAL="${RANK:-0}"
 
 discover_worker_hosts() {
   local key val
-  for key in $(compgen -v | grep -E '^VC_WORKER_.*_HOSTS$' || true); do
+  # Prefer Volcano worker host list matching our pod/role, skipping unrelated BUSS_IGNORE entries.
+  for key in $(compgen -v | grep -E '^VC_WORKER_.*_HOSTS$' | sort || true); do
     val="${!key:-}"
     if [[ -n "${val}" ]]; then
       tr ',' '\n' <<< "${val}" | sed '/^[[:space:]]*$/d'
@@ -184,11 +184,32 @@ done < <(discover_worker_hosts || true)
 NODES=( "${MASTER_ADDR:-${HOST}}" "${WORKER_HOSTS[@]}" )
 TOTAL_NODES="${#NODES[@]}"
 
-# Build NO_PROXY covering every cluster hostname/FQDN so HTTP traffic never hits proxy
+# Build NO_PROXY covering every cluster hostname/FQDN AND resolved IP so HTTP/Ray traffic never hits proxy
 for _n in "${NODES[@]}"; do
   export NO_PROXY="${_n},${NO_PROXY}"
   export no_proxy="${_n},${no_proxy}"
+  _ip="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "${_n}" 2>/dev/null || true)"
+  if [[ -n "${_ip}" ]]; then
+    export NO_PROXY="${_ip},${NO_PROXY}"
+    export no_proxy="${_ip},${no_proxy}"
+  fi
 done
+
+# Detect own index in NODES by RANK or hostname fallback (critical on Volcano jobs where
+# WORLD_SIZE includes auxiliary pods like VC_BUSS_IGNORE_HOSTS or non-head pods share RANK).
+NODE_INDEX="${NODE_RANK_GLOBAL}"
+if [[ "${HOST}" == "${NODES[0]}" || "${HOST}." == "${NODES[0]}."* || "${NODES[0]}" == "${HOST}."* ]]; then
+  NODE_INDEX=0
+else
+  for _i in "${!NODES[@]}"; do
+    _cand="${NODES[${_i}]}"
+    if [[ "${_cand}" == "${HOST}" || "${_cand}" == "${HOST}."* ]]; then
+      NODE_INDEX="${_i}"
+      break
+    fi
+  done
+fi
+echo "[multinode-30b] resolved NODE_INDEX=${NODE_INDEX} (env RANK=${NODE_RANK_GLOBAL}, host=${HOST})"
 
 # Partition nodes into Job A and Job B clusters:
 # SHARED_TRAIN_POOL=1 (TaaS §6.2 physical shared training pool):
@@ -263,24 +284,40 @@ RAY_PORT_A="${RAY_PORT_A:-6401}"
 RAY_PORT_B="${RAY_PORT_B:-6402}"
 RAY_TMP_A="/tmp/ra_$$"
 RAY_TMP_B="/tmp/rb_$$"
-MY_ROLE="$(ROLE_FOR_NODE "${NODE_RANK_GLOBAL}")"
+MY_ROLE="$(ROLE_FOR_NODE "${NODE_INDEX}")"
 
-echo "[multinode-30b] host=${HOST} RANK=${NODE_RANK_GLOBAL}/${TOTAL_NODES} role=${MY_ROLE} mode=${EXP_MODE} shared_pool=${SHARED_TRAIN_POOL} policy=${SCHED_POLICY}"
+# Only the orchestrator node creates OUT_DIR on the shared filesystem.
+if [[ "${MY_ROLE}" == "shared:head" || "${MY_ROLE}" == "A:head" ]]; then
+  mkdir -p "${OUT_DIR}"
+fi
+
+echo "[multinode-30b] host=${HOST} idx=${NODE_INDEX}/${TOTAL_NODES} (RANK=${NODE_RANK_GLOBAL}) role=${MY_ROLE} mode=${EXP_MODE} shared_pool=${SHARED_TRAIN_POOL} policy=${SCHED_POLICY}"
 echo "[multinode-30b] nodes=${NODES[*]} needed=${NEEDED_NODES} homo=${HOMOGENEOUS_WORKLOAD}"
 echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${RAY_PORT_A} headB=${HEAD_B_HOST}:${RAY_PORT_B} OUT_DIR=${OUT_DIR}"
 echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} sync_holds_train=${SYNC_HOLDS_TRAIN} offload_policy=${OFFLOAD_POLICY} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B} nA=${ROLLOUT_N_A} nB=${ROLLOUT_N_B}"
 
 wait_for_tcp_port() {
   local host="$1" port="$2" timeout="${3:-600}" waited=0
-  while ! python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); s.close()" "${host}" "${port}" 2>/dev/null; do
+  local ip
+  ip="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "${host}" 2>/dev/null || echo "${host}")"
+  while ! python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); s.close()" "${ip}" "${port}" 2>/dev/null; do
     if (( waited >= timeout )); then
-      echo "[multinode-30b][FATAL] Timed out waiting for ${host}:${port}" >&2
+      echo "[multinode-30b][FATAL] Timed out waiting for ${host}(${ip}):${port}" >&2
       return 1
     fi
     sleep 3
     waited=$((waited + 3))
   done
 }
+
+resolve_ip() {
+  python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$1" 2>/dev/null || echo "$1"
+}
+
+HEAD_A_IP="$(resolve_ip "${HEAD_A_HOST}")"
+HEAD_B_IP="$(resolve_ip "${HEAD_B_HOST}")"
+MY_IP="$(resolve_ip "${HOST}")"
+echo "[multinode-30b] resolved IPs: self=${MY_IP} headA=${HEAD_A_IP} headB=${HEAD_B_IP}"
 
 # ------------------------------------------------------------------ #
 # Worker nodes and head Ray services
@@ -290,20 +327,21 @@ TRAIN_RES_JSON="{\"${TRAIN_NODE_RES}\": ${NPUS_PER_NODE}}"
 ROLLOUT_RES_JSON="{\"${ROLLOUT_NODE_RES}\": ${NPUS_PER_NODE}}"
 
 if [[ "${MY_ROLE}" == "idle" ]]; then
-  echo "[multinode-30b] Node ${NODE_RANK_GLOBAL} is idle for NEEDED_NODES=${NEEDED_NODES}; sleeping."
+  echo "[multinode-30b] Node ${NODE_INDEX} (${HOST}) is idle for NEEDED_NODES=${NEEDED_NODES}; sleeping."
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "shared:worker" ]]; then
   trap 'ray stop --force >/dev/null 2>&1 || true' EXIT
-  echo "[multinode-30b] Joining BOTH Ray-A (${HEAD_A_HOST}:${RAY_PORT_A}) and Ray-B (${HEAD_B_HOST}:${RAY_PORT_B}) as shared train worker ..."
-  wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
-  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+  mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
+  echo "[multinode-30b] Joining BOTH Ray-A (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B (${HEAD_B_IP}:${RAY_PORT_B}) as shared train worker ..."
+  wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
+  wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
   WPID_A=$!
-  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
   WPID_B=$!
@@ -312,38 +350,40 @@ if [[ "${MY_ROLE}" == "shared:worker" ]]; then
 fi
 
 if [[ "${MY_ROLE}" == "A:rollout" ]]; then
-  echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_HOST}:${RAY_PORT_A} (rollout node) ..."
-  wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
-  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --temp-dir="${RAY_TMP_A}" \
+  mkdir -p "${RAY_TMP_A}"
+  echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} (rollout node) ..."
+  wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
+  ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_A}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:rollout" ]]; then
-  echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_HOST}:${RAY_PORT_B} (rollout node) ..."
-  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --temp-dir="${RAY_TMP_B}" \
+  mkdir -p "${RAY_TMP_B}"
+  echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} (rollout node) ..."
+  wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "A:worker" ]]; then
-  echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_HOST}:${RAY_PORT_A} ..."
-  wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
-  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --num-cpus="${CPUS_PER_RAY}" --block
+  echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} ..."
+  wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
+  ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:worker" ]]; then
-  echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_HOST}:${RAY_PORT_B} ..."
-  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --num-cpus="${CPUS_PER_RAY}" --block
+  echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} ..."
+  wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:head" ]]; then
-  echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_HOST}:${RAY_PORT_B} ..."
-  ray start --head --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_IP}:${RAY_PORT_B} ..."
+  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
@@ -351,17 +391,18 @@ fi
 # ------------------------------------------------------------------ #
 # RANK=0 (shared:head or A:head): Orchestrate NexScheduler + Ray + Jobs
 # ------------------------------------------------------------------ #
+mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
 if [[ "${MY_ROLE}" == "shared:head" ]]; then
-  echo "[multinode-30b] Starting Ray-A head (${RAY_PORT_A}) and Ray-B head (${RAY_PORT_B}) on shared train head ${HEAD_A_HOST} ..."
-  ray start --head --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+  echo "[multinode-30b] Starting Ray-A head (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) on shared train head ${MY_IP} ..."
+  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
-  ray start --head --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
 else
-  echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_HOST}:${RAY_PORT_A} ..."
-  ray start --head --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+  echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_IP}:${RAY_PORT_A} ..."
+  ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
 fi
@@ -377,8 +418,8 @@ fi
 wait_for_ray_nodes() {
   local addr="$1" need="$2" timeout="${3:-600}" waited=0
   while true; do
-    local alive
-    alive="$(RAY_ADDRESS="${addr}" python3 - "${addr}" "${TRAIN_NODE_RES}" "${NEED_TRAIN_RES}" "${ROLLOUT_NODE_RES}" "${NEED_ROLLOUT_RES}" <<'PY' 2>/dev/null | tail -n1 || echo 0
+    local status
+    status="$(RAY_ADDRESS="${addr}" python3 - "${addr}" "${TRAIN_NODE_RES}" "${NEED_TRAIN_RES}" "${ROLLOUT_NODE_RES}" "${NEED_ROLLOUT_RES}" <<'PY' 2>&1 || true
 import sys, ray
 addr, tres, tneed, rres, rneed = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], float(sys.argv[5])
 ray.init(address=addr, ignore_reinit_error=True)
@@ -390,18 +431,25 @@ try:
         ok = False
     if rres and rneed > 0 and res.get(rres, 0) < rneed:
         ok = False
-    print(alive if ok else 0)
+    print(f"OK:{alive}" if ok else f"WAIT:{alive}:{res.get(tres,0)}/{tneed}:{res.get(rres,0)}/{rneed}")
 finally:
     ray.shutdown()
 PY
 )"
-    [[ "${alive}" =~ ^[0-9]+$ ]] || alive=0
-    if [[ "${alive}" -ge "${need}" ]]; then
-      echo "[multinode-30b] Ray ${addr} ready with ${alive}/${need} alive nodes"
-      break
+    local last_line
+    last_line="$(printf '%s\n' "${status}" | tail -n1)"
+    if [[ "${last_line}" == OK:* ]]; then
+      local alive="${last_line#OK:}"
+      if [[ "${alive}" -ge "${need}" ]]; then
+        echo "[multinode-30b] Ray ${addr} ready with ${alive}/${need} alive nodes"
+        break
+      fi
+    fi
+    if (( waited % 15 == 0 )); then
+      echo "[multinode-30b] Waiting for Ray ${addr} (${need} nodes): ${last_line}" | tee -a "${OUT_DIR}/boot.log"
     fi
     if (( waited >= timeout )); then
-      echo "[multinode-30b][FATAL] Ray ${addr} only has ${alive}/${need} ready nodes after ${timeout}s" >&2
+      echo "[multinode-30b][FATAL] Ray ${addr} not ready after ${timeout}s: ${status}" | tee -a "${OUT_DIR}/boot.log" >&2
       exit 1
     fi
     sleep 3
@@ -409,9 +457,11 @@ PY
   done
 }
 
-wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
-wait_for_ray_nodes "${HEAD_A_HOST}:${RAY_PORT_A}" "${EXPECTED_NODES_PER_JOB}" 600
-wait_for_ray_nodes "${HEAD_B_HOST}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
+wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+wait_for_ray_nodes "${HEAD_A_IP}:${RAY_PORT_A}" "${EXPECTED_NODES_PER_JOB}" 600
+wait_for_ray_nodes "${HEAD_B_IP}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
+
+SCHED_IP="$(resolve_ip "${SCHED_HOST}")"
 
 SCHED_PID=""
 cleanup() {
@@ -456,7 +506,7 @@ if [[ "${EXP_MODE}" == "shared" ]]; then
     -d "{\"total_gpus\": ${TRAIN_POOL_GPUS}, \"pools\": ${POOLS_JSON}, \"scheduling_policy\": \"${SCHED_POLICY}\", \"switch_cost_weight\": ${SWITCH_COST_WEIGHT}, \"reset\": true}" \
     | tee "${OUT_DIR}/configure.json"
   echo ""
-  SCHED_URL="http://${SCHED_HOST}:${SCHED_PORT}"
+  SCHED_URL="http://${SCHED_IP}:${SCHED_PORT}"
 fi
 
 TRAIN_GPUS_PER_JOB=$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))
@@ -577,13 +627,13 @@ RC_A=0
 RC_B=0
 
 if [[ "${EXP_MODE}" == "job_serial" ]]; then
-  run_job "job-a" "${HEAD_A_HOST}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
-  run_job "job-b" "${HEAD_B_HOST}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" || RC_B=$?
+  run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
+  run_job "job-b" "${HEAD_B_IP}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" || RC_B=$?
 else
-  run_job "job-a" "${HEAD_A_HOST}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" &
+  run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" &
   PID_A=$!
   sleep 5
-  run_job "job-b" "${HEAD_B_HOST}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" &
+  run_job "job-b" "${HEAD_B_IP}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" &
   PID_B=$!
   wait "${PID_A}" || RC_A=$?
   wait "${PID_B}" || RC_B=$?
