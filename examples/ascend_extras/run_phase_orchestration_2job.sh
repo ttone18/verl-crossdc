@@ -111,7 +111,7 @@ launch_job() {
     PYTHONPATH="${VERL_DIR}:${PYTHONPATH:-}" \
     python3 -m verl.trainer.main_ppo \
       trainer.v1.trainer_mode=nexscheduler_sync \
-      +ray_kwargs.ray_init.address="127.0.0.1:${ray_port}" \
+      ray_kwargs.ray_init.address="127.0.0.1:${ray_port}" \
       algorithm.adv_estimator=grpo \
       algorithm.use_kl_in_reward=False \
       data.train_files="${TRAIN_FILE}" \

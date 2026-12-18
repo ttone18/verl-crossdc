@@ -55,6 +55,10 @@ MODEL_BASE="${MODEL_BASE:-/root/work}"
 MODEL_PATH="${MODEL_PATH:-${MODEL_BASE}/models/Qwen3-30B-A3B}"
 
 # Datasets: asymmetric workload (Job A = DAPO-Math-17k long-tail, Job B = GSM8K/light math)
+# Note on reward scales:
+#   - train-00000-of-00001.parquet uses reward in {-1, 1} (matches math_dapo.py default).
+#   - train-math-verify.parquet uses reward in {0, 1}; override TRAIN_FILE_A if desired
+#     and confirm math_verify is enabled/installed in verl/utils/reward_score/__init__.py.
 TRAIN_FILE_A="${TRAIN_FILE_A:-${MODEL_BASE}/datas/DAPO-Math-17k-Processed/processed/train-00000-of-00001.parquet}"
 TRAIN_FILE_B="${TRAIN_FILE_B:-${MODEL_BASE}/data/gsm8k_train_verl.parquet}"
 VAL_FILE_A="${VAL_FILE_A:-${MODEL_BASE}/datas/M2PO-main/data/math500/test.parquet}"
@@ -90,7 +94,9 @@ ROLLOUT_N_B="${ROLLOUT_N_B:-4}"
 ROLLOUT_TP="${ROLLOUT_TP:-4}"
 BATCH_SIZE_A="${BATCH_SIZE_A:-32}"
 BATCH_SIZE_B="${BATCH_SIZE_B:-32}"
-MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-16}"
+PARAM_SYNC_STEP="${PARAM_SYNC_STEP:-1}"
+MINI_BATCH_SIZE_A="${MINI_BATCH_SIZE_A:-$((BATCH_SIZE_A / PARAM_SYNC_STEP))}"
+MINI_BATCH_SIZE_B="${MINI_BATCH_SIZE_B:-$((BATCH_SIZE_B / PARAM_SYNC_STEP))}"
 MICRO_BSZ="${MICRO_BSZ:-2}"
 PPO_MAX_TOKEN_LEN="${PPO_MAX_TOKEN_LEN:-16384}"
 BUCKET_MB="${BUCKET_MB:-128}"
@@ -243,7 +249,8 @@ wait_for_ray_nodes() {
   local addr="$1" need="$2" timeout="${3:-600}" waited=0
   while true; do
     local alive
-    alive="$(RAY_ADDRESS="${addr}" python3 -c "import ray; ray.init(address='${addr}', ignore_reinit_error=True); print(sum(1 for n in ray.nodes() if n.get('Alive')))" 2>/dev/null || echo 0)"
+    alive="$(RAY_ADDRESS="${addr}" python3 -c "import ray; ray.init(address='${addr}', ignore_reinit_error=True); print(sum(1 for n in ray.nodes() if n.get('Alive')))" 2>/dev/null | tail -n1 || echo 0)"
+    [[ "${alive}" =~ ^[0-9]+$ ]] || alive=0
     if [[ "${alive}" -ge "${need}" ]]; then
       echo "[multinode-30b] Ray ${addr} ready with ${alive}/${need} alive nodes"
       break
@@ -317,7 +324,8 @@ run_job() {
   local max_resp="$6"
   local rollout_n="$7"
   local bsz="$8"
-  local policy="$9"
+  local mini_bsz="$9"
+  local policy="${10}"
 
   local tb_dir="${OUT_DIR}/tb/${job_id}"
   mkdir -p "${tb_dir}"
@@ -356,8 +364,8 @@ run_job() {
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.enable_delta="${ENABLE_DELTA}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.delta_codec="${DELTA_CODEC}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.bandwidth_limit_mbps="${BW_MBPS}" \
-      +ray_kwargs.ray_init.address="${ray_addr}" \
-      +ray_kwargs.ray_init.namespace="${job_id}" \
+      ray_kwargs.ray_init.address="${ray_addr}" \
+      ray_kwargs.ray_init.namespace="${job_id}" \
       algorithm.adv_estimator=grpo \
       algorithm.use_kl_in_reward=False \
       data.train_files="${train_file}" \
@@ -372,7 +380,7 @@ run_job() {
       actor_rollout_ref.model.enable_gradient_checkpointing=True \
       actor_rollout_ref.actor.strategy=fsdp2 \
       actor_rollout_ref.actor.optim.lr=1e-6 \
-      actor_rollout_ref.actor.ppo_mini_batch_size="${MINI_BATCH_SIZE}" \
+      actor_rollout_ref.actor.ppo_mini_batch_size="${mini_bsz}" \
       actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu="${MICRO_BSZ}" \
       actor_rollout_ref.actor.use_dynamic_bsz=True \
       actor_rollout_ref.actor.ppo_max_token_len_per_gpu="${PPO_MAX_TOKEN_LEN}" \
@@ -384,7 +392,7 @@ run_job() {
       actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
       actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=4 \
       actor_rollout_ref.ref.fsdp_config.param_offload=True \
-      trainer.v1.separate_async.parameter_sync_step=1 \
+      trainer.v1.separate_async.parameter_sync_step="${PARAM_SYNC_STEP}" \
       trainer.v1.separate_async.num_warmup_batches=1 \
       trainer.v1.separate_async.hybrid_rollout.enable_switch=False \
       trainer.logger='["console","tensorboard"]' \
@@ -404,13 +412,13 @@ RC_A=0
 RC_B=0
 
 if [[ "${EXP_MODE}" == "job_serial" ]]; then
-  run_job "job-a" "${HEAD_A_HOST}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "off_policy" || RC_A=$?
-  run_job "job-b" "${HEAD_B_HOST}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "off_policy" || RC_B=$?
+  run_job "job-a" "${HEAD_A_HOST}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
+  run_job "job-b" "${HEAD_B_HOST}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" || RC_B=$?
 else
-  run_job "job-a" "${HEAD_A_HOST}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "off_policy" &
+  run_job "job-a" "${HEAD_A_HOST}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" &
   PID_A=$!
   sleep 5
-  run_job "job-b" "${HEAD_B_HOST}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "off_policy" &
+  run_job "job-b" "${HEAD_B_HOST}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" &
   PID_B=$!
   wait "${PID_A}" || RC_A=$?
   wait "${PID_B}" || RC_B=$?
