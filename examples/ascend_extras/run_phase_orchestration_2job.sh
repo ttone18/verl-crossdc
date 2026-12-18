@@ -30,6 +30,7 @@ mkdir -p "${OUT_DIR}"
 export NO_PROXY="localhost,127.0.0.1,${NO_PROXY:-}"
 export no_proxy="localhost,127.0.0.1,${no_proxy:-}"
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+export RAY_AUTH_MODE=disabled
 
 echo "[phase-demo] OUT_DIR=${OUT_DIR}"
 echo "[phase-demo] Starting NexScheduler on :${SCHED_PORT} (pool=${POOL_GPUS} GPUs, switch_cost_weight=${SWITCH_COST_WEIGHT})"
