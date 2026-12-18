@@ -32,19 +32,16 @@
 #     Starts `ray start --address=...` joining the assigned Ray head for its
 #     job/cluster and blocks until the head finishes (or Ray stops).
 #
-# Default 6-node (48 x 910B) topology (2 train + 1 rollout per job):
-#   - RANK 0,1 = Job A train (16 cards, head-A=0 + NexScheduler on 0)
-#   - RANK 2,3 = Job B train (16 cards, head-B=2)
-#   - RANK 4   = Job A standalone vLLM rollout (8 cards)
-#   - RANK 5   = Job B standalone vLLM rollout (8 cards)
-#   Default logical pool: TRAIN_POOL_GPUS=16 (2:1 contention), WAN_POOL_SLOTS=1.
-#   Set TRAIN_POOL_GPUS=32 to let both 16-card trainers run concurrently and
-#   isolate `wan=1` contention.
+# Default 4-node TaaS-style shared-training-pool topology (SHARED_TRAIN_POOL=1):
+#   - RANK 0,1 = Job A AND Job B training pool (16 cards total, both Ray-A and Ray-B)
+#   - RANK 2   = Job A standalone vLLM rollout (8 cards, Ray-A only)
+#   - RANK 3   = Job B standalone vLLM rollout (8 cards, Ray-B only)
+#   Both jobs request TRAIN_GPUS_PER_JOB=16 against the same physical 16-card pool;
+#   NexScheduler arbitrates train-phase leases so A/B alternate per step.
 #
-# Optional 4-node (32 x 910B) topology (set TRAIN_NODES_PER_JOB=1):
-#   - RANK 0 = Job A train (8 cards, head-A + NexScheduler), RANK 1 = Job B train (8 cards, head-B)
-#   - RANK 2 = Job A rollout (8 cards), RANK 3 = Job B rollout (8 cards)
-#   with TRAIN_POOL_GPUS=8, WAN_POOL_SLOTS=1.
+# Exclusive mode (SHARED_TRAIN_POOL=0) or EXP_MODE!=shared keeps one dedicated
+# trainer node set per job: default is still 2 train + 1 rollout per job (6 nodes).
+# Set TRAIN_NODES_PER_JOB=1 for a 4-node exclusive run.
 
 set -euo pipefail
 
@@ -58,10 +55,16 @@ MODEL_PATH="${MODEL_PATH:-${MODEL_BASE}/models/Qwen3-30B-A3B}"
 #   - train-00000-of-00001.parquet uses reward in {-1, 1} (matches math_dapo.py default).
 #   - train-math-verify.parquet uses reward in {0, 1}; override TRAIN_FILE_A if desired
 #     and confirm math_verify is enabled/installed in verl/utils/reward_score/__init__.py.
+USER_TRAIN_FILE_B="${TRAIN_FILE_B:-}"
+USER_VAL_FILE_B="${VAL_FILE_B:-}"
+USER_MAX_RESP_B="${MAX_RESP_B:-}"
+USER_ROLLOUT_N_B="${ROLLOUT_N_B:-}"
 TRAIN_FILE_A="${TRAIN_FILE_A:-${MODEL_BASE}/datas/DAPO-Math-17k-Processed/processed/train-00000-of-00001.parquet}"
-TRAIN_FILE_B="${TRAIN_FILE_B:-${MODEL_BASE}/data/gsm8k_train_verl.parquet}"
 VAL_FILE_A="${VAL_FILE_A:-${MODEL_BASE}/datas/M2PO-main/data/math500/test.parquet}"
-VAL_FILE_B="${VAL_FILE_B:-${MODEL_BASE}/data/gsm8k_test_verl.parquet}"
+# Fallback dataset check (in case DAPO-Math-17k is absent on some host)
+if [[ ! -e "${TRAIN_FILE_A}" && -e "${MODEL_BASE}/data/math/train.parquet" ]]; then
+  TRAIN_FILE_A="${MODEL_BASE}/data/math/train.parquet"
+fi
 
 # Experiment & scheduling knobs
 EXP_MODE="${EXP_MODE:-shared}"                # shared | split_exclusive | job_serial
@@ -78,13 +81,40 @@ ENABLE_DELTA="${ENABLE_DELTA:-False}"
 DELTA_CODEC="${DELTA_CODEC:-overwrite_zlib}"
 BW_MBPS="${BW_MBPS:-0.0}"
 
-# 6-node default (2 train + 1 rollout per job = 16 train + 8 rollout per job, 48 NPUs)
-# so Qwen3-30B-A3B has comfortable FSDP2 HBM headroom on 61GB 910B cards.
-# Override TRAIN_NODES_PER_JOB=1 for a 4-node (32-NPU) run.
+# Default 4-node TaaS §6.2 faithful shared-training-pool layout (SHARED_TRAIN_POOL=1):
+#   - RANK 0..T-1: shared physical training pool (both Ray-A and Ray-B join with
+#     resource `verl_train: 1`, total TRAIN_NODES_PER_JOB*8 cards).
+#   - RANK T..T+R-1: Job A standalone vLLM rollout (Ray-A only, `verl_rollout: 1`).
+#   - RANK T+R..T+2R-1: Job B standalone vLLM rollout (Ray-B only, `verl_rollout: 1`).
+#   Default disables separate `wan` pool gating (WAN_POOL_SLOTS=0) and delta sync
+#   (ENABLE_DELTA=False) and enables SYNC_HOLDS_TRAIN=1 so train/weight_sync/init
+#   hand over the shared NPUs safely with explicit offload + empty_cache.
+#
+# Exclusive mode (SHARED_TRAIN_POOL=0 or EXP_MODE!=shared) keeps dedicated
+# trainer nodes per job (6 nodes when T=2, R=1; 4 nodes when T=1, R=1).
+
+# Default TaaS-faithful shared mode uses 4 nodes (2 shared train + 2 rollout).
+if [[ "${EXP_MODE}" == "shared" ]]; then
+  SHARED_TRAIN_POOL="${SHARED_TRAIN_POOL:-1}"
+else
+  SHARED_TRAIN_POOL="${SHARED_TRAIN_POOL:-0}"
+fi
 TRAIN_NODES_PER_JOB="${TRAIN_NODES_PER_JOB:-2}"
 ROLLOUT_NODES_PER_JOB="${ROLLOUT_NODES_PER_JOB:-1}"
 TRAIN_POOL_GPUS="${TRAIN_POOL_GPUS:-$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))}"
-WAN_POOL_SLOTS="${WAN_POOL_SLOTS:-1}"
+# Default 0 disables separate cross-DC WAN link gating (pure TaaS train-pool MVP);
+# set WAN_POOL_SLOTS=1 to re-enable WAN link serialization.
+WAN_POOL_SLOTS="${WAN_POOL_SLOTS:-0}"
+if [[ "${WAN_POOL_SLOTS}" -gt 0 ]]; then
+  WAN_POOL_NAME="wan"
+else
+  WAN_POOL_NAME="none"
+fi
+SYNC_HOLDS_TRAIN="${SYNC_HOLDS_TRAIN:-${SHARED_TRAIN_POOL}}"
+OFFLOAD_POLICY="${OFFLOAD_POLICY:-False}"
+# Default to homogeneous workload (same dataset/length/n) for apples-to-apples TaaS §6.2
+# Split vs Shared comparison; set HOMOGENEOUS_WORKLOAD=0 (or override *_B) for §6.3 ablations.
+HOMOGENEOUS_WORKLOAD="${HOMOGENEOUS_WORKLOAD:-1}"
 
 # Response lengths & thinking mode:
 #   Qwen3-30B-A3B defaults to thinking mode (<think>...</think> often uses 1k-8k+
@@ -92,7 +122,7 @@ WAN_POOL_SLOTS="${WAN_POOL_SLOTS:-1}"
 #   chars for the final answer (`\boxed{...}` / `#### ...`), so truncating
 #   mid-thinking yields -1 (math_dapo) or 0 (gsm8k) reward.
 #   Default ENABLE_THINKING=False avoids runaway thinking truncation while keeping
-#   fast scheduling runs (MAX_RESP_A=4096, MAX_RESP_B=2048).
+#   fast scheduling runs (MAX_RESP_A=4096).
 #   If running thinking mode, override with:
 #     ENABLE_THINKING=True MAX_RESP_A=8192 MAX_RESP_B=4096
 #   (matches official run_qwen3_30b_a3b_megatron.sh / sapo_trainer 30B defaults;
@@ -100,9 +130,19 @@ WAN_POOL_SLOTS="${WAN_POOL_SLOTS:-1}"
 ENABLE_THINKING="${ENABLE_THINKING:-False}"
 MAX_PROMPT_LEN="${MAX_PROMPT_LEN:-2048}"
 MAX_RESP_A="${MAX_RESP_A:-4096}"
-MAX_RESP_B="${MAX_RESP_B:-2048}"
 ROLLOUT_N_A="${ROLLOUT_N_A:-8}"
-ROLLOUT_N_B="${ROLLOUT_N_B:-4}"
+if [[ "${HOMOGENEOUS_WORKLOAD}" == "1" ]]; then
+  TRAIN_FILE_B="${USER_TRAIN_FILE_B:-${TRAIN_FILE_A}}"
+  VAL_FILE_B="${USER_VAL_FILE_B:-${VAL_FILE_A}}"
+  MAX_RESP_B="${USER_MAX_RESP_B:-${MAX_RESP_A}}"
+  ROLLOUT_N_B="${USER_ROLLOUT_N_B:-${ROLLOUT_N_A}}"
+else
+  TRAIN_FILE_B="${USER_TRAIN_FILE_B:-${MODEL_BASE}/data/gsm8k_train_verl.parquet}"
+  VAL_FILE_B="${USER_VAL_FILE_B:-${MODEL_BASE}/data/gsm8k_test_verl.parquet}"
+  MAX_RESP_B="${USER_MAX_RESP_B:-2048}"
+  ROLLOUT_N_B="${USER_ROLLOUT_N_B:-4}"
+fi
+CPUS_PER_RAY="${CPUS_PER_RAY:-48}"
 ROLLOUT_TP="${ROLLOUT_TP:-4}"
 BATCH_SIZE_A="${BATCH_SIZE_A:-32}"
 BATCH_SIZE_B="${BATCH_SIZE_B:-32}"
@@ -151,42 +191,69 @@ for _n in "${NODES[@]}"; do
 done
 
 # Partition nodes into Job A and Job B clusters:
-# 4-node layout (T=1, R=1): [0]=A-train(head-A), [1]=B-train(head-B), [2]=A-rollout, [3]=B-rollout
-# 6-node layout (T=2, R=1): [0,1]=A-train(head-A=[0]), [2,3]=B-train(head-B=[2]), [4]=A-rollout, [5]=B-rollout
-NEEDED_NODES=$(( (TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB) * 2 ))
-if [[ "${TOTAL_NODES}" -lt "${NEEDED_NODES}" ]]; then
-  echo "[multinode-30b][FATAL] Need ${NEEDED_NODES} nodes (2*(${TRAIN_NODES_PER_JOB}+${ROLLOUT_NODES_PER_JOB})), got ${TOTAL_NODES}: ${NODES[*]}" >&2
-  exit 1
-fi
-
-if [[ "${TRAIN_NODES_PER_JOB}" -eq 1 && "${ROLLOUT_NODES_PER_JOB}" -eq 1 ]]; then
+# SHARED_TRAIN_POOL=1 (TaaS §6.2 physical shared training pool):
+#   4-node layout (T=2, R=1): [0,1]=shared train (Ray-A & Ray-B), [2]=A-rollout, [3]=B-rollout
+#   3-node layout (T=1, R=1): [0]=shared train (Ray-A & Ray-B),   [1]=A-rollout, [2]=B-rollout
+# SHARED_TRAIN_POOL=0 (exclusive trainer nodes per job):
+#   4-node layout (T=1, R=1): [0]=A-train(head-A), [1]=B-train(head-B), [2]=A-rollout, [3]=B-rollout
+#   6-node layout (T=2, R=1): [0,1]=A-train(head-A=[0]), [2,3]=B-train(head-B=[2]), [4]=A-rollout, [5]=B-rollout
+TRAIN_NODE_RES=""
+ROLLOUT_NODE_RES=""
+if [[ "${SHARED_TRAIN_POOL}" == "1" ]]; then
+  NEEDED_NODES=$(( TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB * 2 ))
+  if [[ "${TOTAL_NODES}" -lt "${NEEDED_NODES}" ]]; then
+    echo "[multinode-30b][FATAL] Shared mode needs ${NEEDED_NODES} nodes (${TRAIN_NODES_PER_JOB}+2*${ROLLOUT_NODES_PER_JOB}), got ${TOTAL_NODES}: ${NODES[*]}" >&2
+    exit 1
+  fi
   HEAD_A_IDX=0
-  HEAD_B_IDX=1
-  ROLE_FOR_NODE() {
-    case "$1" in
-      0) echo "A:head" ;;
-      1) echo "B:head" ;;
-      2) echo "A:worker" ;;
-      3) echo "B:worker" ;;
-      *) echo "idle" ;;
-    esac
-  }
-else
-  HEAD_A_IDX=0
-  HEAD_B_IDX="${TRAIN_NODES_PER_JOB}"
-  A_ROLLOUT_START=$(( TRAIN_NODES_PER_JOB * 2 ))
-  B_ROLLOUT_START=$(( A_ROLLOUT_START + ROLLOUT_NODES_PER_JOB ))
+  HEAD_B_IDX=0
+  TRAIN_NODE_RES="verl_train"
+  ROLLOUT_NODE_RES="verl_rollout"
+  B_ROLLOUT_START=$(( TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB ))
   ROLE_FOR_NODE() {
     local idx="$1"
-    if [[ "${idx}" -eq "${HEAD_A_IDX}" ]]; then echo "A:head"
-    elif [[ "${idx}" -lt "${TRAIN_NODES_PER_JOB}" ]]; then echo "A:worker"
-    elif [[ "${idx}" -eq "${HEAD_B_IDX}" ]]; then echo "B:head"
-    elif [[ "${idx}" -lt "${A_ROLLOUT_START}" ]]; then echo "B:worker"
-    elif [[ "${idx}" -lt "${B_ROLLOUT_START}" ]]; then echo "A:worker"
-    elif [[ "${idx}" -lt "${NEEDED_NODES}" ]]; then echo "B:worker"
+    if [[ "${idx}" -eq 0 ]]; then echo "shared:head"
+    elif [[ "${idx}" -lt "${TRAIN_NODES_PER_JOB}" ]]; then echo "shared:worker"
+    elif [[ "${idx}" -lt "${B_ROLLOUT_START}" ]]; then echo "A:rollout"
+    elif [[ "${idx}" -lt "${NEEDED_NODES}" ]]; then echo "B:rollout"
     else echo "idle"
     fi
   }
+else
+  NEEDED_NODES=$(( (TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB) * 2 ))
+  if [[ "${TOTAL_NODES}" -lt "${NEEDED_NODES}" ]]; then
+    echo "[multinode-30b][FATAL] Need ${NEEDED_NODES} nodes (2*(${TRAIN_NODES_PER_JOB}+${ROLLOUT_NODES_PER_JOB})), got ${TOTAL_NODES}: ${NODES[*]}" >&2
+    exit 1
+  fi
+  if [[ "${TRAIN_NODES_PER_JOB}" -eq 1 && "${ROLLOUT_NODES_PER_JOB}" -eq 1 ]]; then
+    HEAD_A_IDX=0
+    HEAD_B_IDX=1
+    ROLE_FOR_NODE() {
+      case "$1" in
+        0) echo "A:head" ;;
+        1) echo "B:head" ;;
+        2) echo "A:worker" ;;
+        3) echo "B:worker" ;;
+        *) echo "idle" ;;
+      esac
+    }
+  else
+    HEAD_A_IDX=0
+    HEAD_B_IDX="${TRAIN_NODES_PER_JOB}"
+    A_ROLLOUT_START=$(( TRAIN_NODES_PER_JOB * 2 ))
+    B_ROLLOUT_START=$(( A_ROLLOUT_START + ROLLOUT_NODES_PER_JOB ))
+    ROLE_FOR_NODE() {
+      local idx="$1"
+      if [[ "${idx}" -eq "${HEAD_A_IDX}" ]]; then echo "A:head"
+      elif [[ "${idx}" -lt "${TRAIN_NODES_PER_JOB}" ]]; then echo "A:worker"
+      elif [[ "${idx}" -eq "${HEAD_B_IDX}" ]]; then echo "B:head"
+      elif [[ "${idx}" -lt "${A_ROLLOUT_START}" ]]; then echo "B:worker"
+      elif [[ "${idx}" -lt "${B_ROLLOUT_START}" ]]; then echo "A:worker"
+      elif [[ "${idx}" -lt "${NEEDED_NODES}" ]]; then echo "B:worker"
+      else echo "idle"
+      fi
+    }
+  fi
 fi
 
 HEAD_A_HOST="${NODES[${HEAD_A_IDX}]}"
@@ -194,12 +261,14 @@ HEAD_B_HOST="${NODES[${HEAD_B_IDX}]}"
 SCHED_HOST="${NODES[0]}"
 RAY_PORT_A="${RAY_PORT_A:-6401}"
 RAY_PORT_B="${RAY_PORT_B:-6402}"
+RAY_TMP_A="/tmp/ra_$$"
+RAY_TMP_B="/tmp/rb_$$"
 MY_ROLE="$(ROLE_FOR_NODE "${NODE_RANK_GLOBAL}")"
 
-echo "[multinode-30b] host=${HOST} RANK=${NODE_RANK_GLOBAL}/${TOTAL_NODES} role=${MY_ROLE} mode=${EXP_MODE} policy=${SCHED_POLICY}"
-echo "[multinode-30b] nodes=${NODES[*]}"
+echo "[multinode-30b] host=${HOST} RANK=${NODE_RANK_GLOBAL}/${TOTAL_NODES} role=${MY_ROLE} mode=${EXP_MODE} shared_pool=${SHARED_TRAIN_POOL} policy=${SCHED_POLICY}"
+echo "[multinode-30b] nodes=${NODES[*]} needed=${NEEDED_NODES} homo=${HOMOGENEOUS_WORKLOAD}"
 echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${RAY_PORT_A} headB=${HEAD_B_HOST}:${RAY_PORT_B} OUT_DIR=${OUT_DIR}"
-echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B}"
+echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} sync_holds_train=${SYNC_HOLDS_TRAIN} offload_policy=${OFFLOAD_POLICY} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B} nA=${ROLLOUT_N_A} nB=${ROLLOUT_N_B}"
 
 wait_for_tcp_port() {
   local host="$1" port="$2" timeout="${3:-600}" waited=0
@@ -213,63 +282,126 @@ wait_for_tcp_port() {
   done
 }
 
-# Fallback dataset check (in case DAPO-Math-17k is absent on some host, allow fallback)
-if [[ ! -e "${TRAIN_FILE_A}" && -e "${MODEL_BASE}/data/math/train.parquet" ]]; then
-  TRAIN_FILE_A="${MODEL_BASE}/data/math/train.parquet"
-fi
-
 # ------------------------------------------------------------------ #
-# Worker nodes (A:worker / B:worker) and B:head Ray service
+# Worker nodes and head Ray services
 # ------------------------------------------------------------------ #
 ray stop --force >/dev/null 2>&1 || true
+TRAIN_RES_JSON="{\"${TRAIN_NODE_RES}\": ${NPUS_PER_NODE}}"
+ROLLOUT_RES_JSON="{\"${ROLLOUT_NODE_RES}\": ${NPUS_PER_NODE}}"
 
 if [[ "${MY_ROLE}" == "idle" ]]; then
   echo "[multinode-30b] Node ${NODE_RANK_GLOBAL} is idle for NEEDED_NODES=${NEEDED_NODES}; sleeping."
   exit 0
 fi
 
+if [[ "${MY_ROLE}" == "shared:worker" ]]; then
+  trap 'ray stop --force >/dev/null 2>&1 || true' EXIT
+  echo "[multinode-30b] Joining BOTH Ray-A (${HEAD_A_HOST}:${RAY_PORT_A}) and Ray-B (${HEAD_B_HOST}:${RAY_PORT_B}) as shared train worker ..."
+  wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
+  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
+  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
+    --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
+  WPID_A=$!
+  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+    --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
+    --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
+  WPID_B=$!
+  wait "${WPID_A}" "${WPID_B}"
+  exit 0
+fi
+
+if [[ "${MY_ROLE}" == "A:rollout" ]]; then
+  echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_HOST}:${RAY_PORT_A} (rollout node) ..."
+  wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
+  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --temp-dir="${RAY_TMP_A}" \
+    --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
+  exit 0
+fi
+
+if [[ "${MY_ROLE}" == "B:rollout" ]]; then
+  echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_HOST}:${RAY_PORT_B} (rollout node) ..."
+  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
+  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --temp-dir="${RAY_TMP_B}" \
+    --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
+  exit 0
+fi
+
 if [[ "${MY_ROLE}" == "A:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_HOST}:${RAY_PORT_A} ..."
   wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
-  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --num-cpus=48 --block
+  ray start --address="${HEAD_A_HOST}:${RAY_PORT_A}" --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_HOST}:${RAY_PORT_B} ..."
   wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600
-  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --num-cpus=48 --block
+  ray start --address="${HEAD_B_HOST}:${RAY_PORT_B}" --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:head" ]]; then
   echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_HOST}:${RAY_PORT_B} ..."
   ray start --head --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
-    --min-worker-port=21000 --max-worker-port=21999 --include-dashboard=false --num-cpus=48 --block
+    --min-worker-port=21000 --max-worker-port=21999 --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --block
   exit 0
 fi
 
 # ------------------------------------------------------------------ #
-# RANK=0 (A:head): Orchestrate NexScheduler + Ray-A + Job A & Job B
+# RANK=0 (shared:head or A:head): Orchestrate NexScheduler + Ray + Jobs
 # ------------------------------------------------------------------ #
-echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_HOST}:${RAY_PORT_A} ..."
-ray start --head --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
-  --min-worker-port=20000 --max-worker-port=20999 --include-dashboard=false --num-cpus=48 >/dev/null
+if [[ "${MY_ROLE}" == "shared:head" ]]; then
+  echo "[multinode-30b] Starting Ray-A head (${RAY_PORT_A}) and Ray-B head (${RAY_PORT_B}) on shared train head ${HEAD_A_HOST} ..."
+  ray start --head --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
+  ray start --head --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+    --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
+else
+  echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_HOST}:${RAY_PORT_A} ..."
+  ray start --head --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
+fi
 
-# Wait until both Ray-A and Ray-B clusters have all expected nodes joined.
+# Wait until both Ray-A and Ray-B clusters have all expected nodes (and labels) joined.
 EXPECTED_NODES_PER_JOB=$((TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB))
+NEED_TRAIN_RES=0
+NEED_ROLLOUT_RES=0
+if [[ "${SHARED_TRAIN_POOL}" == "1" ]]; then
+  NEED_TRAIN_RES=$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))
+  NEED_ROLLOUT_RES=$((ROLLOUT_NODES_PER_JOB * NPUS_PER_NODE))
+fi
 wait_for_ray_nodes() {
   local addr="$1" need="$2" timeout="${3:-600}" waited=0
   while true; do
     local alive
-    alive="$(RAY_ADDRESS="${addr}" python3 -c "import ray; ray.init(address='${addr}', ignore_reinit_error=True); print(sum(1 for n in ray.nodes() if n.get('Alive')))" 2>/dev/null | tail -n1 || echo 0)"
+    alive="$(RAY_ADDRESS="${addr}" python3 - "${addr}" "${TRAIN_NODE_RES}" "${NEED_TRAIN_RES}" "${ROLLOUT_NODE_RES}" "${NEED_ROLLOUT_RES}" <<'PY' 2>/dev/null | tail -n1 || echo 0
+import sys, ray
+addr, tres, tneed, rres, rneed = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], float(sys.argv[5])
+ray.init(address=addr, ignore_reinit_error=True)
+try:
+    alive = sum(1 for n in ray.nodes() if n.get("Alive"))
+    res = ray.cluster_resources()
+    ok = True
+    if tres and tneed > 0 and res.get(tres, 0) < tneed:
+        ok = False
+    if rres and rneed > 0 and res.get(rres, 0) < rneed:
+        ok = False
+    print(alive if ok else 0)
+finally:
+    ray.shutdown()
+PY
+)"
     [[ "${alive}" =~ ^[0-9]+$ ]] || alive=0
     if [[ "${alive}" -ge "${need}" ]]; then
       echo "[multinode-30b] Ray ${addr} ready with ${alive}/${need} alive nodes"
       break
     fi
     if (( waited >= timeout )); then
-      echo "[multinode-30b][FATAL] Ray ${addr} only has ${alive}/${need} nodes after ${timeout}s" >&2
+      echo "[multinode-30b][FATAL] Ray ${addr} only has ${alive}/${need} ready nodes after ${timeout}s" >&2
       exit 1
     fi
     sleep 3
@@ -314,9 +446,14 @@ if [[ "${EXP_MODE}" == "shared" ]]; then
     sleep 1
   done
 
+  if [[ "${WAN_POOL_SLOTS}" -gt 0 ]]; then
+    POOLS_JSON="{\"train\": ${TRAIN_POOL_GPUS}, \"wan\": ${WAN_POOL_SLOTS}}"
+  else
+    POOLS_JSON="{\"train\": ${TRAIN_POOL_GPUS}}"
+  fi
   curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${SCHED_PORT}/phase/configure" \
     -H "Content-Type: application/json" \
-    -d "{\"total_gpus\": ${TRAIN_POOL_GPUS}, \"pools\": {\"train\": ${TRAIN_POOL_GPUS}, \"wan\": ${WAN_POOL_SLOTS}}, \"scheduling_policy\": \"${SCHED_POLICY}\", \"switch_cost_weight\": ${SWITCH_COST_WEIGHT}, \"reset\": true}" \
+    -d "{\"total_gpus\": ${TRAIN_POOL_GPUS}, \"pools\": ${POOLS_JSON}, \"scheduling_policy\": \"${SCHED_POLICY}\", \"switch_cost_weight\": ${SWITCH_COST_WEIGHT}, \"reset\": true}" \
     | tee "${OUT_DIR}/configure.json"
   echo ""
   SCHED_URL="http://${SCHED_HOST}:${SCHED_PORT}"
@@ -353,8 +490,11 @@ run_job() {
     NEXSCHEDULER_JOB_ID="${job_id}" \
     NEXSCHEDULER_PHASE_GPUS="${TRAIN_GPUS_PER_JOB}" \
     NEXSCHEDULER_TRAIN_POOL="train" \
-    NEXSCHEDULER_WAN_POOL="wan" \
+    NEXSCHEDULER_WAN_POOL="${WAN_POOL_NAME}" \
     NEXSCHEDULER_WAN_SLOTS="${WAN_POOL_SLOTS}" \
+    NEXSCHEDULER_SYNC_HOLDS_TRAIN="${SYNC_HOLDS_TRAIN}" \
+    VERL_TRAIN_NODE_RESOURCE="${TRAIN_NODE_RES}" \
+    VERL_ROLLOUT_NODE_RESOURCE="${ROLLOUT_NODE_RES}" \
     NEXSCHEDULER_WINDOW_POLICY="${policy}" \
     NEXSCHEDULER_MODEL_HINT="Qwen3-30B-A3B" \
     PYTHONPATH="${VERL_DIR}:${PYTHONPATH:-}" \
@@ -411,6 +551,7 @@ run_job() {
       actor_rollout_ref.actor.entropy_coeff=0 \
       actor_rollout_ref.actor.fsdp_config.param_offload=True \
       actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
+      actor_rollout_ref.actor.fsdp_config.offload_policy="${OFFLOAD_POLICY}" \
       actor_rollout_ref.ref.strategy=fsdp2 \
       actor_rollout_ref.ref.use_torch_compile=False \
       actor_rollout_ref.ref.fsdp_config.model_dtype=bfloat16 \
@@ -452,32 +593,71 @@ T_END=$(date +%s)
 WALL_S=$((T_END - T_START))
 echo "[multinode-30b] Finished EXP_MODE=${EXP_MODE} policy=${SCHED_POLICY} wall=${WALL_S}s exit_a=${RC_A} exit_b=${RC_B}"
 
+ALLOC_NPUS=$((NEEDED_NODES * NPUS_PER_NODE))
+TOTAL_STEPS=$((STEPS_A + STEPS_B))
+TIMELINE_ARG=""
 if [[ "${EXP_MODE}" == "shared" ]]; then
   curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/phase/timeline" > "${OUT_DIR}/phase_timeline.json"
-  python3 - "${OUT_DIR}/phase_timeline.json" "${WALL_S}" <<'PY'
-import json, sys
-tl = json.load(open(sys.argv[1]))
-wall_s = float(sys.argv[2])
-events = tl.get("events", [])
-grants = [e for e in events if e.get("event") == "PHASE_GRANTED"]
-comps = [e for e in events if e.get("event") == "PHASE_COMPLETED"]
-queued = [e for e in events if e.get("event") == "PHASE_QUEUED"]
+  TIMELINE_ARG="${OUT_DIR}/phase_timeline.json"
+fi
 
-train_dur = sum(e["duration_s"] for e in comps if e.get("pool") == "train" and e.get("status") == "ok")
-wan_dur = sum(e["duration_s"] for e in comps if e.get("pool") == "wan" and e.get("status") == "ok")
-train_waits = [e["wait_s"] for e in grants if e.get("pool") == "train"]
-wan_waits = [e["wait_s"] for e in grants if e.get("pool") == "wan"]
+python3 - "${WALL_S}" "${ALLOC_NPUS}" "${TOTAL_STEPS}" "${EXP_MODE}" "${SCHED_POLICY}" "${SHARED_TRAIN_POOL}" "${TIMELINE_ARG}" <<'PY'
+import json, math, sys
+wall_s = float(sys.argv[1])
+alloc_npus = int(sys.argv[2])
+total_steps = int(sys.argv[3])
+mode = sys.argv[4]
+policy = sys.argv[5]
+shared_pool = sys.argv[6]
+tl_path = sys.argv[7]
+
+npu_hours = alloc_npus * wall_s / 3600.0
+npu_h_per_step = npu_hours / max(1, total_steps)
+steps_per_hour = total_steps / max(1e-9, wall_s / 3600.0)
+
+def pct(vals, p):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, math.ceil(p / 100.0 * len(s)) - 1))
+    return s[idx]
 
 print("\n=== Scheduling Benchmark Summary ===")
-print(f"policy={tl.get('scheduling_policy')} pools={tl.get('pools')} wall_s={wall_s:.1f}s")
-print(f"grants={len(grants)} queued={len(queued)} completions={len(comps)}")
-if train_waits:
-    print(f"train_wait_avg={sum(train_waits)/len(train_waits):.2f}s max={max(train_waits):.2f}s active_train_s={train_dur:.1f}s")
-if wan_waits:
-    print(f"wan_wait_avg={sum(wan_waits)/len(wan_waits):.2f}s max={max(wan_waits):.2f}s active_wan_s={wan_dur:.1f}s")
-print("job_traces=", json.dumps(tl.get("job_traces", {}), indent=2))
+print(f"mode={mode} shared_train_pool={shared_pool} policy={policy} alloc_npus={alloc_npus} total_steps={total_steps}")
+print(f"wall_s={wall_s:.1f}s npu_hours={npu_hours:.3f} npu_hours_per_step={npu_h_per_step:.3f} steps_per_hour={steps_per_hour:.1f}")
+
+if tl_path:
+    tl = json.load(open(tl_path))
+    events = tl.get("events", [])
+    grants = [e for e in events if e.get("event") == "PHASE_GRANTED"]
+    comps = [e for e in events if e.get("event") == "PHASE_COMPLETED"]
+    queued = [e for e in events if e.get("event") == "PHASE_QUEUED"]
+
+    train_comps = [e for e in comps if e.get("pool") == "train" and e.get("status") == "ok"]
+    train_compute_s = sum(e["duration_s"] for e in train_comps if e.get("phase") == "train")
+    train_sync_s = sum(e["duration_s"] for e in train_comps if e.get("phase") == "weight_sync")
+    train_aux_s = sum(e["duration_s"] for e in train_comps if e.get("phase") == "aux")
+    train_busy_s = train_compute_s + train_sync_s + train_aux_s
+    util_pct = 100.0 * train_busy_s / max(1e-9, wall_s)
+    bubble_pct = max(0.0, 100.0 - util_pct)
+
+    train_grants = [e for e in grants if e.get("pool") == "train"]
+    train_waits = [e["wait_s"] for e in train_grants]
+    switches = sum(
+        1 for i in range(1, len(train_grants)) if train_grants[i]["job_id"] != train_grants[i - 1]["job_id"]
+    )
+    wan_grants = [e for e in grants if e.get("pool") == "wan"]
+    wan_waits = [e["wait_s"] for e in wan_grants]
+    wan_dur = sum(e["duration_s"] for e in comps if e.get("pool") == "wan" and e.get("status") == "ok")
+
+    print(f"pools={tl.get('pools')} grants={len(grants)} queued={len(queued)} completions={len(comps)} train_switches={switches}")
+    print(f"train_busy_s={train_busy_s:.1f}s (train={train_compute_s:.1f}s sync={train_sync_s:.1f}s aux={train_aux_s:.1f}s) util={util_pct:.1f}% bubble={bubble_pct:.1f}%")
+    if train_waits:
+        print(f"train_wait_avg={sum(train_waits)/len(train_waits):.2f}s p95={pct(train_waits, 95):.2f}s max={max(train_waits):.2f}s")
+    if wan_waits:
+        print(f"wan_wait_avg={sum(wan_waits)/len(wan_waits):.2f}s p95={pct(wan_waits, 95):.2f}s max={max(wan_waits):.2f}s active_wan_s={wan_dur:.1f}s")
+    print("job_traces=", json.dumps(tl.get("job_traces", {}), indent=2))
 PY
-fi
 
 echo "[multinode-30b] TensorBoard logs under: ${OUT_DIR}/tb"
 if [[ "${RC_A}" -ne 0 || "${RC_B}" -ne 0 ]]; then

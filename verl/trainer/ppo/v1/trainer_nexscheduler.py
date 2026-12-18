@@ -366,11 +366,18 @@ class PPOTrainerNexSchedulerSeparateAsync(PPOTrainerSeparateAsync):
         super().__init__(*args, **kwargs)
         self._phase_client: NexSchedulerPhaseClient | None = None
         self._train_pool = os.environ.get("NEXSCHEDULER_TRAIN_POOL", "default").strip() or "default"
-        self._wan_pool = os.environ.get("NEXSCHEDULER_WAN_POOL", "default").strip() or "default"
+        raw_wan_pool = os.environ.get("NEXSCHEDULER_WAN_POOL", "default").strip()
+        self._wan_pool: str | None = None if raw_wan_pool.lower() in ("", "none", "off", "disabled") else raw_wan_pool
         default_gpus = int(self.config.trainer.n_gpus_per_node) * int(self.config.trainer.nnodes)
         self._train_gpus = int(os.environ.get("NEXSCHEDULER_PHASE_GPUS", str(default_gpus)))
-        default_wan_slots = 1 if self._wan_pool != "default" else self._train_gpus
+        default_wan_slots = 1 if (self._wan_pool and self._wan_pool != "default") else self._train_gpus
         self._wan_slots = int(os.environ.get("NEXSCHEDULER_WAN_SLOTS", str(default_wan_slots)))
+        self._sync_holds_train = os.environ.get("NEXSCHEDULER_SYNC_HOLDS_TRAIN", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self._job_registered = False
 
         sched_url = os.environ.get("NEXSCHEDULER_URL", "").strip()
         if sched_url:
@@ -389,15 +396,113 @@ class PPOTrainerNexSchedulerSeparateAsync(PPOTrainerSeparateAsync):
                 algo=algo,
             )
 
-    def on_init_end(self):
-        if self._phase_client is not None:
+    def _ensure_registered(self) -> None:
+        if self._phase_client is not None and not self._job_registered:
             self._phase_client.register_job()
+            self._job_registered = True
+
+    def _release_train_memory(self, *, suppress_errors: bool = False) -> None:
+        """Flush async D2H offload and clear allocator cache on shared physical training NPUs."""
+        if not self._sync_holds_train:
+            return
+        try:
+            actor_wg = getattr(self, "actor_rollout_wg", None)
+            if actor_wg is not None and hasattr(actor_wg, "release_device_memory"):
+                actor_wg.release_device_memory(offload_actor=True)
+            ref_wg = getattr(self, "ref_policy_wg", None)
+            if (
+                ref_wg is not None
+                and ref_wg is not actor_wg
+                and hasattr(ref_wg, "release_device_memory")
+            ):
+                ref_wg.release_device_memory(offload_actor=False)
+        except Exception as exc:
+            if suppress_errors:
+                logger.warning("[NexScheduler] release_device_memory failed during unwinding: %s", exc)
+            else:
+                raise
+
+    def _setup(self):
+        if self._phase_client is not None and self._sync_holds_train:
+            self._ensure_registered()
             with self._phase_client.phase_lease(
                 step=0,
+                phase="aux",
+                pool=self._train_pool,
+                gpu_count=self._train_gpus,
+            ):
+                failed = False
+                try:
+                    super()._setup()
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    self._release_train_memory(suppress_errors=failed)
+        else:
+            super()._setup()
+
+    @contextmanager
+    def _weight_sync_lease(self, step: int, timing_raw: dict | None = None) -> Iterator[None]:
+        """Acquire train (if physical-sharing) and/or wan leases around weight sync."""
+        if self._phase_client is None:
+            yield
+            return
+        if self._sync_holds_train and self._wan_pool and self._wan_slots > 0 and self._wan_pool != self._train_pool:
+            with self._phase_client.phase_lease(
+                step=step,
+                phase="weight_sync",
+                pool=self._train_pool,
+                gpu_count=self._train_gpus,
+                timing_raw=timing_raw,
+            ):
+                failed = False
+                try:
+                    with self._phase_client.phase_lease(
+                        step=step,
+                        phase="weight_sync",
+                        pool=self._wan_pool,
+                        gpu_count=self._wan_slots,
+                        timing_raw=timing_raw,
+                    ):
+                        yield
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    self._release_train_memory(suppress_errors=failed)
+        elif self._sync_holds_train:
+            with self._phase_client.phase_lease(
+                step=step,
+                phase="weight_sync",
+                pool=self._train_pool,
+                gpu_count=self._train_gpus,
+                timing_raw=timing_raw,
+            ):
+                failed = False
+                try:
+                    yield
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    self._release_train_memory(suppress_errors=failed)
+        elif self._wan_pool and self._wan_slots > 0:
+            with self._phase_client.phase_lease(
+                step=step,
                 phase="weight_sync",
                 pool=self._wan_pool,
                 gpu_count=self._wan_slots,
+                timing_raw=timing_raw,
             ):
+                yield
+        else:
+            yield
+
+    def on_init_end(self):
+        if self._phase_client is not None:
+            self._ensure_registered()
+            with self._weight_sync_lease(step=0):
                 super().on_init_end()
         else:
             super().on_init_end()
@@ -447,18 +552,19 @@ class PPOTrainerNexSchedulerSeparateAsync(PPOTrainerSeparateAsync):
                 gpu_count=self._train_gpus,
                 timing_raw=timing_raw,
             ):
-                return _run_train(batch)
+                failed = False
+                try:
+                    return _run_train(batch)
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    self._release_train_memory(suppress_errors=failed)
         return _run_train(batch)
 
     def on_step_end(self):
         if self._phase_client is not None:
-            with self._phase_client.phase_lease(
-                step=self.global_steps,
-                phase="weight_sync",
-                pool=self._wan_pool,
-                gpu_count=self._wan_slots,
-                timing_raw=self.timing_raw,
-            ):
+            with self._weight_sync_lease(step=self.global_steps, timing_raw=self.timing_raw):
                 super().on_step_end()
         else:
             super().on_step_end()

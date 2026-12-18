@@ -837,3 +837,33 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def release_device_memory(self, offload_actor: bool = True):
+        """Synchronize D2H offload and clear allocator cache before handing off shared NPUs/GPUs."""
+        actor = getattr(self, "actor", None)
+        if offload_actor and actor is not None:
+            is_offload_param = getattr(actor.engine, "is_param_offload_enabled", False)
+            is_offload_opt = getattr(actor.engine, "is_optimizer_offload_enabled", False)
+            if is_offload_param or is_offload_opt:
+                actor.engine.to(
+                    device="cpu",
+                    model=is_offload_param,
+                    optimizer=is_offload_opt,
+                    grad=is_offload_param,
+                )
+        dev = get_torch_device()
+        if dev.is_available():
+            dev.synchronize()
+        aggressive_empty_cache(force_sync=True)
+        if dev.is_available():
+            alloc_gb = dev.memory_allocated() / (1024**3)
+            resv_gb = dev.memory_reserved() / (1024**3)
+            logger.info(
+                "[release_device_memory] role=%s allocated=%.2fGB reserved=%.2fGB",
+                self.role,
+                alloc_gb,
+                resv_gb,
+            )
+            return {"allocated_gb": alloc_gb, "reserved_gb": resv_gb}
+        return {"allocated_gb": 0.0, "reserved_gb": 0.0}

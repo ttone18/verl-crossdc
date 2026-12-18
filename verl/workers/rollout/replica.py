@@ -203,6 +203,7 @@ class RolloutReplica(ABC):
             resource_pool_spec=resource_pool_spec,
             mapping=None,
             max_colocate_count=2,
+            accelerator_type=os.environ.get("VERL_ROLLOUT_NODE_RESOURCE") or None,
         )
         resource_pool_manager.create_resource_pool()
         self.resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]

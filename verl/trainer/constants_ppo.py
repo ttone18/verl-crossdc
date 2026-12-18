@@ -155,6 +155,9 @@ def get_ppo_ray_runtime_env(config=None):
         "NEXSCHEDULER_TRAIN_POOL",
         "NEXSCHEDULER_WAN_POOL",
         "NEXSCHEDULER_WAN_SLOTS",
+        "NEXSCHEDULER_SYNC_HOLDS_TRAIN",
+        "VERL_TRAIN_NODE_RESOURCE",
+        "VERL_ROLLOUT_NODE_RESOURCE",
         "TENSORBOARD_DIR",
         "VERL_RAY_JOB_ID",
     ):
