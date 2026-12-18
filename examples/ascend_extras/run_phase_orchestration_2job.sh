@@ -3,14 +3,15 @@
 #
 # - Starts NexScheduler API server with NEXSCHEDULER_USE_SHAREGROUP=1 and
 #   NEXSCHEDULER_PHASE_POOL_GPUS=4 (logical shared 4-NPU phase budget).
-# - Launches TWO real verl V1 GRPO training jobs concurrently:
-#     * job-a: physical NPUs 0,1,2,3 (4 cards), 3 steps, Qwen3-0.6B
-#     * job-b: physical NPUs 4,5,6,7 (4 cards), 3 steps, Qwen3-0.6B
-# - Because each job requests gpu_count=4 per Phase (rollout / train / weight_sync)
-#   and the shared pool budget is 4, NexScheduler arbitrates every single Phase
-#   via ShareGroup + HRRS + JobTrace, allowing job-a and job-b to interleave at
-#   Step/Phase boundaries instead of waiting for an entire job to finish.
-# - Exports the complete Phase timeline JSON to ${OUT_DIR}/phase_timeline.json.
+# - Starts TWO isolated Ray heads on separate ports & temp dirs, each pinned to
+#   4 disjoint physical NPUs:
+#     * job-a: ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 (Ray :6401), 3 steps, Qwen3-0.6B
+#     * job-b: ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 (Ray :6402), 3 steps, Qwen3-0.6B
+#   Isolating Ray heads avoids verl V1's cluster-singleton TransferQueue collision
+#   (where job-a's tq.close() tears down job-b's TransferQueue on a shared Ray).
+# - Both jobs share the SAME NexScheduler PhaseCoordinator (4-NPU budget) so
+#   every rollout / train / weight_sync Phase is arbitrated by ShareGroup + HRRS
+#   + JobTrace, causing job-a and job-b to interleave at Step/Phase boundaries.
 
 set -euo pipefail
 
@@ -29,7 +30,6 @@ mkdir -p "${OUT_DIR}"
 
 export NO_PROXY="localhost,127.0.0.1,${NO_PROXY:-}"
 export no_proxy="localhost,127.0.0.1,${no_proxy:-}"
-export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export RAY_AUTH_MODE=disabled
 
 echo "[phase-demo] OUT_DIR=${OUT_DIR}"
@@ -44,14 +44,18 @@ echo "[phase-demo] Starting NexScheduler on :${SCHED_PORT} (pool=${POOL_GPUS} GP
 ) > "${OUT_DIR}/scheduler.log" 2>&1 &
 SCHED_PID=$!
 
+RAY_TMP_A="/tmp/ray_phase_a_$$"
+RAY_TMP_B="/tmp/ray_phase_b_$$"
+
 cleanup() {
-  echo "[phase-demo] Stopping NexScheduler (pid=${SCHED_PID})"
+  echo "[phase-demo] Stopping NexScheduler (pid=${SCHED_PID}) and Ray instances"
   kill "${SCHED_PID}" 2>/dev/null || true
   wait "${SCHED_PID}" 2>/dev/null || true
+  ray stop --force >/dev/null 2>&1 || true
+  rm -rf "${RAY_TMP_A}" "${RAY_TMP_B}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-  # Wait for NexScheduler /health
 for i in $(seq 1 60); do
   if curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/health" >/dev/null 2>&1; then
     echo "[phase-demo] NexScheduler healthy after ${i}s"
@@ -65,29 +69,35 @@ for i in $(seq 1 60); do
   sleep 1
 done
 
-# Start ONE shared local Ray head across all 8 NPUs; each job connects to it in
-# its own Ray namespace so placement groups partition the 8 NPUs cleanly (4+4)
-# without two local ray.init() calls racing on the same dashboard/GCS ports or
-# double-booking physical NPUs.
 ray stop --force >/dev/null 2>&1 || true
-RAY_PORT="${RAY_PORT:-6399}"
-echo "[phase-demo] Starting shared Ray head on :${RAY_PORT} (8 NPUs)"
-ray start --head --port="${RAY_PORT}" --include-dashboard=false --num-cpus=32 >/dev/null
+mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
 
-cleanup() {
-  echo "[phase-demo] Stopping NexScheduler (pid=${SCHED_PID}) and shared Ray"
-  kill "${SCHED_PID}" 2>/dev/null || true
-  wait "${SCHED_PID}" 2>/dev/null || true
-  ray stop --force >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
+# Start two completely isolated Ray heads on disjoint port ranges and NPU subsets.
+# Leave RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES unset here so each Ray
+# head exposes its 4 visible NPUs as local devices 0..3 cleanly to its own actors.
+echo "[phase-demo] Starting Ray-A (:6401, NPUs 0,1,2,3) and Ray-B (:6402, NPUs 4,5,6,7)"
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 \
+  ray start --head --port=6401 --node-manager-port=6411 --object-manager-port=6421 \
+    --min-worker-port=20000 --max-worker-port=20999 \
+    --temp-dir="${RAY_TMP_A}" --include-dashboard=false --num-cpus=48 >/dev/null
+
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 \
+  ray start --head --port=6402 --node-manager-port=6412 --object-manager-port=6422 \
+    --min-worker-port=21000 --max-worker-port=21999 \
+    --temp-dir="${RAY_TMP_B}" --include-dashboard=false --num-cpus=48 >/dev/null
 
 launch_job() {
   local job_id="$1"
-  echo "[phase-demo] Launching ${job_id} on shared Ray :${RAY_PORT} (4 NPUs, steps=${STEPS})"
+  local cards="$2"
+  local ray_port="$3"
+  echo "[phase-demo] Launching ${job_id} on Ray :${ray_port} (NPUs ${cards}, steps=${STEPS})"
   (
     cd "${VERL_DIR}"
-    RAY_ADDRESS="127.0.0.1:${RAY_PORT}" \
+    ASCEND_RT_VISIBLE_DEVICES="${cards}" \
+    RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 \
+    RAY_ADDRESS="127.0.0.1:${ray_port}" \
     NEXSCHEDULER_URL="http://127.0.0.1:${SCHED_PORT}" \
     NEXSCHEDULER_JOB_ID="${job_id}" \
     NEXSCHEDULER_PHASE_GPUS=4 \
@@ -95,8 +105,7 @@ launch_job() {
     PYTHONPATH="${VERL_DIR}:${PYTHONPATH:-}" \
     python3 -m verl.trainer.main_ppo \
       trainer.v1.trainer_mode=nexscheduler_sync \
-      +ray_kwargs.ray_init.address="127.0.0.1:${RAY_PORT}" \
-      +ray_kwargs.ray_init.namespace="${job_id}" \
+      +ray_kwargs.ray_init.address="127.0.0.1:${ray_port}" \
       algorithm.adv_estimator=grpo \
       algorithm.use_kl_in_reward=False \
       data.train_files="${TRAIN_FILE}" \
@@ -143,9 +152,8 @@ launch_job() {
   eval "${job_id//-/_}_PID=$!"
 }
 
-launch_job "job-a"
-sleep 3
-launch_job "job-b"
+launch_job "job-a" "0,1,2,3" 6401
+launch_job "job-b" "4,5,6,7" 6402
 
 RC_A=0
 RC_B=0
@@ -154,7 +162,6 @@ wait "${job_b_PID}" || RC_B=$?
 
 echo "[phase-demo] job-a exit=${RC_A}, job-b exit=${RC_B}"
 
-# Export and summarize Phase timeline
 curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/phase/timeline" > "${OUT_DIR}/phase_timeline.json"
 
 python3 - "${OUT_DIR}/phase_timeline.json" <<'PY'
