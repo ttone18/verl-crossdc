@@ -65,6 +65,7 @@ async def _run(args: argparse.Namespace) -> None:
                 "crossdc_http": {
                     "forward_mode": args.forward_mode,
                     "enable_delta": args.enable_delta,
+                    "delta_codec": args.delta_codec,
                     "bandwidth_limit_mbps": args.bw_mbps,
                     "target_device": "cpu",
                 }
@@ -110,6 +111,11 @@ def main() -> None:
     ap.add_argument("--bucket-mb", type=int, default=128)
     ap.add_argument("--forward-mode", choices=["direct", "chain", "tree"], default="tree")
     ap.add_argument("--enable-delta", action="store_true")
+    ap.add_argument(
+        "--delta-codec",
+        choices=["overwrite_zlib", "sparse_element", "xor_zlib"],
+        default="overwrite_zlib",
+    )
     ap.add_argument("--bw-mbps", type=float, default=0.0)
     ap.add_argument("--steps", type=int, default=3)
     args = ap.parse_args()

@@ -113,10 +113,16 @@ def _load_crossdc_engine_module():
     utils_mod = types.ModuleType("verl.workers.rollout.utils")
     utils_mod.ensure_async_iterator = ensure_async_iterator
 
+    # Load the real migrated crossdc_delta package from verl/checkpoint_engine/crossdc_delta.
+    delta_pkg_dir = VERL_ROOT / "verl/checkpoint_engine/crossdc_delta"
+    delta_pkg = types.ModuleType("verl.checkpoint_engine.crossdc_delta")
+    delta_pkg.__path__ = [str(delta_pkg_dir)]
+
     stubs = {
         "verl": types.ModuleType("verl"),
         "verl.checkpoint_engine": types.ModuleType("verl.checkpoint_engine"),
         "verl.checkpoint_engine.base": base_mod,
+        "verl.checkpoint_engine.crossdc_delta": delta_pkg,
         "verl.workers": types.ModuleType("verl.workers"),
         "verl.workers.rollout": types.ModuleType("verl.workers.rollout"),
         "verl.workers.rollout.utils": utils_mod,
@@ -124,6 +130,22 @@ def _load_crossdc_engine_module():
     for k, v in stubs.items():
         saved[k] = sys.modules.get(k)
         sys.modules[k] = v
+
+    # Execute crossdc_delta submodules + __init__.py under the stubbed package name.
+    for sub in ("delta_codec", "sparse_element_delta", "__init__"):
+        fqn = (
+            "verl.checkpoint_engine.crossdc_delta"
+            if sub == "__init__"
+            else f"verl.checkpoint_engine.crossdc_delta.{sub}"
+        )
+        sub_spec = importlib.util.spec_from_file_location(fqn, str(delta_pkg_dir / f"{sub}.py"))
+        assert sub_spec is not None and sub_spec.loader is not None
+        sub_mod = delta_pkg if sub == "__init__" else importlib.util.module_from_spec(sub_spec)
+        if sub != "__init__":
+            saved[fqn] = sys.modules.get(fqn)
+            sys.modules[fqn] = sub_mod
+            setattr(delta_pkg, sub, sub_mod)
+        sub_spec.loader.exec_module(sub_mod)
 
     try:
         spec = importlib.util.spec_from_file_location(
@@ -207,41 +229,52 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
         mod, _ = _load_crossdc_engine_module()
         cls = mod.CrossDCHttpCheckpointEngine
 
-        actors, rollouts = self._wire_cluster(
-            cls, num_actor=1, num_rollout=2, bucket_size=2 << 20, forward_mode="tree", enable_delta=True
-        )
-        try:
-            torch.manual_seed(42)
-            w_big = torch.randn(512, 512, dtype=torch.bfloat16)
-            w_small = torch.randn(64, 64, dtype=torch.bfloat16)
-            sd1 = {"layer.big": w_big.clone(), "layer.small": w_small.clone()}
+        for codec in ("overwrite_zlib", "sparse_element", "xor_zlib"):
+            with self.subTest(delta_codec=codec):
+                actors, rollouts = self._wire_cluster(
+                    cls,
+                    num_actor=1,
+                    num_rollout=2,
+                    bucket_size=2 << 20,
+                    forward_mode="tree",
+                    enable_delta=True,
+                    delta_codec=codec,
+                )
+                try:
+                    torch.manual_seed(42)
+                    w_big = torch.randn(512, 512, dtype=torch.bfloat16)
+                    w_small = torch.randn(64, 64, dtype=torch.bfloat16)
+                    sd1 = {"layer.big": w_big.clone(), "layer.small": w_small.clone()}
 
-            # Step 1 (seed): full raw transfer.
-            m1, recvs1 = self._run_sync_round(actors, rollouts, sd1, step=1)
-            self.assertEqual(m1["crossdc_http/delta_tensors"], 0.0)
-            for r in recvs1:
-                for k, ref in sd1.items():
-                    self.assertTrue(torch.equal(r[k], ref))
+                    # Step 1 (seed): full raw transfer.
+                    m1, recvs1 = self._run_sync_round(actors, rollouts, sd1, step=1)
+                    self.assertEqual(m1["crossdc_http/delta_tensors"], 0.0)
+                    for r in recvs1:
+                        for k, ref in sd1.items():
+                            self.assertTrue(torch.equal(r[k], ref))
 
-            # Step 2 (steady): simulate realistic RL update where ~98% of BF16 weights are unchanged.
-            w_big2 = w_big.clone()
-            w_big2[0, :64] += 0.01  # tiny sparse update
-            w_small2 = w_small.clone()  # completely unchanged
-            sd2 = {"layer.big": w_big2, "layer.small": w_small2}
+                    # Step 2 (steady): simulate realistic RL update where >99% of BF16 weights are unchanged.
+                    w_big2 = w_big.clone()
+                    w_big2[0, :64] += 0.01  # tiny sparse update
+                    w_small2 = w_small.clone()  # completely unchanged
+                    sd2 = {"layer.big": w_big2, "layer.small": w_small2}
 
-            m2, recvs2 = self._run_sync_round(actors, rollouts, sd2, step=2)
-            self.assertEqual(m2["crossdc_http/delta_tensors"], 2.0)
-            self.assertLess(
-                m2["crossdc_http/compression_ratio"],
-                0.05,
-                f"expected >20x compression on sparse RL delta, got ratio={m2['crossdc_http/compression_ratio']}",
-            )
-            for r in recvs2:
-                for k, ref in sd2.items():
-                    self.assertTrue(torch.equal(r[k], ref), f"delta reconstruction mismatch on {k}")
-        finally:
-            for e in actors + rollouts:
-                e.close()
+                    m2, recvs2 = self._run_sync_round(actors, rollouts, sd2, step=2)
+                    self.assertEqual(m2["crossdc_http/delta_tensors"], 2.0)
+                    self.assertLess(
+                        m2["crossdc_http/compression_ratio"],
+                        0.05,
+                        f"[{codec}] expected >20x compression on sparse RL delta, got ratio={m2['crossdc_http/compression_ratio']}",
+                    )
+                    for r in recvs2:
+                        for k, ref in sd2.items():
+                            self.assertTrue(
+                                torch.equal(r[k], ref),
+                                f"[{codec}] delta reconstruction mismatch on {k}",
+                            )
+                finally:
+                    for e in actors + rollouts:
+                        e.close()
 
 
 if __name__ == "__main__":

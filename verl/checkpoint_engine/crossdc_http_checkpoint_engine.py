@@ -69,6 +69,11 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
+from verl.checkpoint_engine.crossdc_delta import (
+    SUPPORTED_DELTA_CODECS,
+    decode_tensor as crossdc_decode_tensor,
+    encode_tensor as crossdc_encode_tensor,
+)
 from verl.workers.rollout.utils import ensure_async_iterator
 
 logger = logging.getLogger(__name__)
@@ -372,9 +377,13 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
 
     Engine kwargs (via ``rollout.checkpoint_engine.engine_kwargs.crossdc_http``):
       * ``forward_mode`` (str): ``"direct"`` | ``"chain"`` | ``"tree"`` (default ``"tree"``).
-      * ``enable_delta`` (bool): Enable lossless in-memory XOR+zlib delta compression
+      * ``enable_delta`` (bool): Enable lossless in-memory delta compression
         between consecutive weight sync steps (default ``False``).
-      * ``delta_zlib_level`` (int): zlib level 1..9 (default ``1`` for fast CPU throughput).
+      * ``delta_codec`` (str): Delta codec to use when ``enable_delta=True``:
+        ``"overwrite_zlib"`` (course-2 byte-run OVERWRITE + zlib, magic ``NXD2``; default),
+        ``"sparse_element"`` (course-2 BF16 element LEB128 varint delta, magic ``NXSE``),
+        or ``"xor_zlib"`` (byte-wise XOR + zlib).
+      * ``delta_zlib_level`` (int): zlib level 1..9 for ``xor_zlib`` (default ``1``).
       * ``bandwidth_limit_mbps`` (float): Optional WAN egress rate cap in Mbps
         (``0`` = unlimited, default ``0.0``).
       * ``http_timeout`` (float): Per-bucket HTTP timeout seconds (default ``120.0``).
@@ -391,6 +400,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         is_master: bool = False,
         forward_mode: str = "tree",
         enable_delta: bool = False,
+        delta_codec: str = "overwrite_zlib",
         delta_zlib_level: int = 1,
         bandwidth_limit_mbps: float = 0.0,
         http_timeout: float = 120.0,
@@ -401,10 +411,14 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
     ) -> None:
         if forward_mode not in ("direct", "chain", "tree"):
             raise ValueError(f"forward_mode must be 'direct'|'chain'|'tree', got {forward_mode!r}")
+        valid_codecs = (*SUPPORTED_DELTA_CODECS, "xor_zlib")
+        if delta_codec not in valid_codecs:
+            raise ValueError(f"delta_codec must be one of {valid_codecs}, got {delta_codec!r}")
         self.bucket_size = max(1 << 20, int(bucket_size))
         self.is_master = bool(is_master)
         self.forward_mode = forward_mode
         self.enable_delta = bool(enable_delta)
+        self.delta_codec = delta_codec
         self.delta_zlib_level = int(delta_zlib_level)
         self.bandwidth_limit_mbps = float(bandwidth_limit_mbps)
         self.http_timeout = float(http_timeout)
@@ -518,7 +532,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self._receiver_snapshot.clear()
 
     # ------------------------------------------------------------------ #
-    # Delta helpers (in-memory lossless XOR + zlib)
+    # Delta helpers (course-2 NXD2 / NXSE codecs + optional XOR+zlib)
     # ------------------------------------------------------------------ #
     def _encode_chunk_for_wire(self, name: str, shape: torch.Size, dtype: torch.dtype, raw_bytes: bytes) -> tuple[str, bytes]:
         """Return (codec, wire_bytes) for one whole tensor when delta is enabled."""
@@ -527,6 +541,12 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         prev = self._sender_snapshot.get(name)
         self._sender_snapshot[name] = (shape_t, dtype_s, raw_bytes)
         if not self.enable_delta or prev is None or prev[0] != shape_t or prev[1] != dtype_s or len(prev[2]) != len(raw_bytes):
+            return "raw", raw_bytes
+
+        if self.delta_codec in SUPPORTED_DELTA_CODECS:
+            artifact = crossdc_encode_tensor(prev[2], raw_bytes, codec=self.delta_codec)
+            if len(artifact) < len(raw_bytes):
+                return self.delta_codec, artifact
             return "raw", raw_bytes
 
         # Fast vectorized uint8 XOR via torch on CPU.
@@ -541,6 +561,17 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
     def _decode_tensor_from_wire(self, name: str, shape: torch.Size, dtype: torch.dtype, codec: str, wire_bytes: bytes) -> torch.Tensor:
         shape_t = tuple(int(d) for d in shape)
         dtype_s = str(dtype)
+        if codec in SUPPORTED_DELTA_CODECS:
+            prev = self._receiver_snapshot.get(name)
+            if prev is None or prev[0] != shape_t or prev[1] != dtype_s:
+                raise RuntimeError(
+                    f"[crossdc_http] received {codec} delta for {name} without matching snapshot"
+                )
+            full_bytes = crossdc_decode_tensor(wire_bytes, prev[2])
+            if self.enable_delta:
+                self._receiver_snapshot[name] = (shape_t, dtype_s, full_bytes)
+            return _bytes_to_uint8_tensor(full_bytes).view(dtype).view(shape)
+
         if codec == "xor_zlib":
             prev = self._receiver_snapshot.get(name)
             if prev is None or prev[0] != shape_t or prev[1] != dtype_s:
@@ -659,7 +690,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 raw_total += len(raw_bytes)
                 num_tensors += 1
                 codec, encoded = self._encode_chunk_for_wire(name, weight.shape, weight.dtype, raw_bytes)
-                if codec == "xor_zlib":
+                if codec != "raw":
                     num_delta_tensors += 1
 
                 if pending_meta and (
