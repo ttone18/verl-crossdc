@@ -380,12 +380,34 @@ if [[ "${MY_ROLE}" == "idle" ]]; then
   exit 0
 fi
 
+run_ray_block() {
+  local t0 rc elapsed
+  t0=$(date +%s)
+  trap 'echo "[multinode-30b] role=${MY_ROLE} caught signal; stopping Ray and exiting 0"; ray stop --force >/dev/null 2>&1 || true; exit 0' TERM INT
+  rc=0
+  "$@" || rc=$?
+  elapsed=$(( $(date +%s) - t0 ))
+  if [[ "${rc}" -eq 0 ]]; then
+    exit 0
+  fi
+  # When master finishes and runs `ray stop --force`, workers' `ray start --block`
+  # may exit non-zero on GCS disconnect; avoid flagging the multi-node job as Failed.
+  if [[ "${elapsed}" -ge 30 ]]; then
+    echo "[multinode-30b] role=${MY_ROLE} ray exited rc=${rc} after ${elapsed}s (cluster teardown); exiting 0"
+    exit 0
+  fi
+  echo "[multinode-30b][FATAL] role=${MY_ROLE} ray exited rc=${rc} after ${elapsed}s" >&2
+  exit "${rc}"
+}
+
 if [[ "${MY_ROLE}" == "shared:worker" ]]; then
   trap 'ray stop --force >/dev/null 2>&1 || true' EXIT
+  trap 'echo "[multinode-30b] role=${MY_ROLE} caught signal; stopping Ray and exiting 0"; ray stop --force >/dev/null 2>&1 || true; exit 0' TERM INT
   mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
   echo "[multinode-30b] Joining BOTH Ray-A (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B (${HEAD_B_IP}:${RAY_PORT_B}) as shared train worker ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  T_WORKER_START=$(date +%s)
   "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
@@ -394,47 +416,54 @@ if [[ "${MY_ROLE}" == "shared:worker" ]]; then
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
   WPID_B=$!
-  wait "${WPID_A}" "${WPID_B}"
-  exit 0
+  RC_WA=0
+  RC_WB=0
+  wait "${WPID_A}" || RC_WA=$?
+  wait "${WPID_B}" || RC_WB=$?
+  ELAPSED_W=$(( $(date +%s) - T_WORKER_START ))
+  if [[ "${RC_WA}" -eq 0 && "${RC_WB}" -eq 0 ]]; then
+    exit 0
+  fi
+  if [[ "${ELAPSED_W}" -ge 30 ]]; then
+    echo "[multinode-30b] role=${MY_ROLE} Ray workers exited (rcA=${RC_WA}, rcB=${RC_WB}) after ${ELAPSED_W}s (cluster teardown); exiting 0"
+    exit 0
+  fi
+  echo "[multinode-30b][FATAL] role=${MY_ROLE} Ray workers exited early (rcA=${RC_WA}, rcB=${RC_WB}) after ${ELAPSED_W}s" >&2
+  exit 1
 fi
 
 if [[ "${MY_ROLE}" == "A:rollout" ]]; then
   mkdir -p "${RAY_TMP_A}"
   echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} (rollout node) ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
-  "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_A}" \
+  run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_A}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
-  exit 0
 fi
 
 if [[ "${MY_ROLE}" == "B:rollout" ]]; then
   mkdir -p "${RAY_TMP_B}"
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} (rollout node) ..."
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
-  "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
+  run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
-  exit 0
 fi
 
 if [[ "${MY_ROLE}" == "A:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
-  "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
-  exit 0
+  run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
 fi
 
 if [[ "${MY_ROLE}" == "B:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} ..."
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
-  "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
-  exit 0
+  run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
 fi
 
 if [[ "${MY_ROLE}" == "B:head" ]]; then
   echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_IP}:${RAY_PORT_B} ..."
-  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  run_ray_block "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --block
-  exit 0
 fi
 
 # ------------------------------------------------------------------ #
