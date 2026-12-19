@@ -23,7 +23,7 @@ VAL_FILE="${VAL_FILE:-/root/work/data/gsm8k_test_verl.parquet}"
 STEPS="${STEPS:-3}"
 SCHED_PORT="${SCHED_PORT:-8091}"
 POOL_GPUS="${POOL_GPUS:-4}"
-SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT:-0.05}"
+SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT:-1.0}"
 OUT_DIR="${OUT_DIR:-/root/work/exp/verl_phase_2job_$(date +%Y%m%d_%H%M%S)}"
 
 mkdir -p "${OUT_DIR}"

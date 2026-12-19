@@ -40,7 +40,7 @@ sleep 1
   exec env \
     NEXSCHEDULER_USE_SHAREGROUP=1 \
     NEXSCHEDULER_PHASE_POOL_GPUS=4 \
-    NEXSCHEDULER_HRRS_SWITCH_COST_WEIGHT=0.05 \
+    NEXSCHEDULER_HRRS_SWITCH_COST_WEIGHT=1.0 \
     python3 -m src.api.api_server --host 127.0.0.1 --port "${SCHED_PORT}"
 ) > "${OUT_DIR}/scheduler.log" 2>&1 &
 SCHED_PID=$!
@@ -63,7 +63,7 @@ done
 # Configure explicit multi-pool capacities: train=4 NPUs, wan=1 cross-DC link slot
 curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${SCHED_PORT}/phase/configure" \
   -H "Content-Type: application/json" \
-  -d '{"total_gpus": 4, "pools": {"train": 4, "wan": 1}, "switch_cost_weight": 0.05, "reset": true}' \
+  -d '{"total_gpus": 4, "pools": {"train": 4, "wan": 1}, "switch_cost_weight": 1.0, "reset": true}' \
   | tee "${OUT_DIR}/configure.json"
 echo ""
 

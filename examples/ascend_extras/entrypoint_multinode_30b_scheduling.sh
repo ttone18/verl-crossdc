@@ -88,7 +88,7 @@ fi
 # Experiment & scheduling knobs
 EXP_MODE="${EXP_MODE:-shared}"                # shared | split_exclusive | job_serial
 SCHED_POLICY="${SCHED_POLICY:-hrrs}"          # hrrs | fcfs | srpt
-SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT:-0.05}"
+SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT:-1.0}"
 STEPS_A="${STEPS_A:-20}"
 STEPS_B="${STEPS_B:-20}"
 SCHED_PORT="${SCHED_PORT:-8095}"
