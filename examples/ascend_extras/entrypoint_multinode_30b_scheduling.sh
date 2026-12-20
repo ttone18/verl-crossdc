@@ -172,8 +172,9 @@ MICRO_BSZ="${MICRO_BSZ:-2}"
 PPO_MAX_TOKEN_LEN="${PPO_MAX_TOKEN_LEN:-16384}"
 BUCKET_MB="${BUCKET_MB:-256}"
 
+EXP_BASE_DIR="${EXP_BASE_DIR:-/root/work/exp}"
 EXP_TAG="${EXP_TAG:-qwen30b_${EXP_MODE}_${SCHED_POLICY}_$(date +%Y%m%d_%H%M%S)}"
-OUT_DIR="${OUT_DIR:-/root/work/exp/${EXP_TAG}}"
+OUT_DIR="${OUT_DIR:-${EXP_BASE_DIR}/${EXP_TAG}}"
 
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export RAY_AUTH_MODE=disabled
@@ -460,32 +461,6 @@ if [[ "${MY_ROLE}" == "B:worker" ]]; then
   run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
 fi
 
-if [[ "${MY_ROLE}" == "B:head" ]]; then
-  echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_IP}:${RAY_PORT_B} ..."
-  run_ray_block "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
-    --min-worker-port=21000 --max-worker-port=21999 --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --block
-fi
-
-# ------------------------------------------------------------------ #
-# RANK=0 (shared:head or A:head): Orchestrate NexScheduler + Ray + Jobs
-# ------------------------------------------------------------------ #
-mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
-if [[ "${MY_ROLE}" == "shared:head" ]]; then
-  echo "[multinode-30b] Starting Ray-A head (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) on shared train head ${MY_IP} ..."
-  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
-    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
-    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
-  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
-    --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
-    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
-else
-  echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_IP}:${RAY_PORT_A} ..."
-  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
-    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
-    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
-fi
-
-# Wait until both Ray-A and Ray-B clusters have all expected nodes (and labels) joined.
 EXPECTED_NODES_PER_JOB=$((TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB))
 NEED_TRAIN_RES=0
 NEED_ROLLOUT_RES=0
@@ -493,6 +468,18 @@ if [[ "${SHARED_TRAIN_POOL}" == "1" ]]; then
   NEED_TRAIN_RES=$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))
   NEED_ROLLOUT_RES=$((ROLLOUT_NODES_PER_JOB * NPUS_PER_NODE))
 fi
+TRAIN_GPUS_PER_JOB=$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))
+TRAINER_MODE="nexscheduler_separate_async"
+if [[ "${EXP_MODE}" != "shared" ]]; then
+  TRAINER_MODE="separate_async"
+fi
+SCHED_URL=""
+
+# Rendezvous dir on shared FS for split_exclusive (where Ray-B head lives on a
+# separate pod from master, so job-b's Ray driver must execute on B:head).
+COORD_KEY="$(printf '%s_%s_%s' "${MASTER_ADDR:-${HEAD_A_HOST}}" "${EXP_MODE}" "${HEAD_B_IP}" | tr -c 'A-Za-z0-9._-' '_')"
+COORD_DIR="${EXP_BASE_DIR}/.coord_${COORD_KEY}"
+
 wait_for_ray_nodes() {
   local addr="$1" need="$2" timeout="${3:-600}" waited=0
   while true; do
@@ -534,64 +521,6 @@ PY
     waited=$((waited + 3))
   done
 }
-
-wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
-wait_for_ray_nodes "${HEAD_A_IP}:${RAY_PORT_A}" "${EXPECTED_NODES_PER_JOB}" 600
-wait_for_ray_nodes "${HEAD_B_IP}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
-
-SCHED_IP="$(resolve_ip "${SCHED_HOST}")"
-
-SCHED_PID=""
-cleanup() {
-  echo "[multinode-30b] Cleaning up NexScheduler and Ray-A ..."
-  if [[ -n "${SCHED_PID}" ]]; then
-    kill "${SCHED_PID}" 2>/dev/null || true
-  fi
-  ray stop --force >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
-SCHED_URL=""
-if [[ "${EXP_MODE}" == "shared" ]]; then
-  pkill -f "src\.api\.api_server.*--port ${SCHED_PORT}" 2>/dev/null || true
-  sleep 1
-  (
-    cd "${SCHED_DIR}"
-    exec env \
-      NEXSCHEDULER_USE_SHAREGROUP=1 \
-      NEXSCHEDULER_PHASE_POOL_GPUS="${TRAIN_POOL_GPUS}" \
-      NEXSCHEDULER_HRRS_SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT}" \
-      NEXSCHEDULER_SCHEDULING_POLICY="${SCHED_POLICY}" \
-      python3 -m src.api.api_server --host 0.0.0.0 --port "${SCHED_PORT}"
-  ) > "${OUT_DIR}/scheduler.log" 2>&1 &
-  SCHED_PID=$!
-
-  for i in $(seq 1 60); do
-    if curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/health" >/dev/null 2>&1; then
-      echo "[multinode-30b] NexScheduler healthy after ${i}s"
-      break
-    fi
-    sleep 1
-  done
-
-  if [[ "${WAN_POOL_SLOTS}" -gt 0 ]]; then
-    POOLS_JSON="{\"train\": ${TRAIN_POOL_GPUS}, \"wan\": ${WAN_POOL_SLOTS}}"
-  else
-    POOLS_JSON="{\"train\": ${TRAIN_POOL_GPUS}}"
-  fi
-  curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${SCHED_PORT}/phase/configure" \
-    -H "Content-Type: application/json" \
-    -d "{\"total_gpus\": ${TRAIN_POOL_GPUS}, \"pools\": ${POOLS_JSON}, \"scheduling_policy\": \"${SCHED_POLICY}\", \"switch_cost_weight\": ${SWITCH_COST_WEIGHT}, \"reset\": true}" \
-    | tee "${OUT_DIR}/configure.json"
-  echo ""
-  SCHED_URL="http://${SCHED_IP}:${SCHED_PORT}"
-fi
-
-TRAIN_GPUS_PER_JOB=$((TRAIN_NODES_PER_JOB * NPUS_PER_NODE))
-TRAINER_MODE="nexscheduler_separate_async"
-if [[ "${EXP_MODE}" != "shared" ]]; then
-  TRAINER_MODE="separate_async"
-fi
 
 run_job() {
   local job_id="$1"
@@ -700,11 +629,196 @@ run_job() {
   ) > "${OUT_DIR}/${job_id}.log" 2>&1
 }
 
+if [[ "${MY_ROLE}" == "B:head" ]]; then
+  mkdir -p "${RAY_TMP_B}" "${COORD_DIR}"
+  JOB_B_DONE_WRITTEN=0
+  cleanup_b() {
+    if [[ "${JOB_B_DONE_WRITTEN}" -eq 0 && -d "${COORD_DIR}" ]]; then
+      printf 'RC_B=1\n' > "${COORD_DIR}/job_b_done.tmp" && mv -f "${COORD_DIR}/job_b_done.tmp" "${COORD_DIR}/job_b_done" || true
+    fi
+    echo "[multinode-30b] Cleaning up Ray-B head ..."
+    ray stop --force >/dev/null 2>&1 || true
+  }
+  trap cleanup_b EXIT
+
+  echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_IP}:${RAY_PORT_B} ..."
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+    --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
+
+  # Sync OUT_DIR and EXP_TAG from A:head (master) via shared filesystem.
+  waited=0
+  while [[ ! -f "${COORD_DIR}/env.sh" ]]; do
+    if [[ -f "${COORD_DIR}/abort" ]]; then
+      echo "[multinode-30b][FATAL] B:head saw abort from A:head before env.sh" >&2
+      exit 1
+    fi
+    if (( waited >= 600 )); then
+      echo "[multinode-30b][FATAL] B:head timed out waiting for ${COORD_DIR}/env.sh" >&2
+      exit 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  # shellcheck disable=SC1091
+  source "${COORD_DIR}/env.sh"
+  echo "[multinode-30b] B:head synced OUT_DIR=${OUT_DIR} EXP_TAG=${EXP_TAG}"
+
+  # Wait locally for Ray-B nodes (driver runs on B:head, a member of Ray-B).
+  wait_for_ray_nodes "${HEAD_B_IP}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
+  touch "${COORD_DIR}/ray_b_ready"
+
+  # Wait for A:head's go signal (immediate in split_exclusive, after job-a in job_serial).
+  waited=0
+  while [[ ! -f "${COORD_DIR}/go_b" ]]; do
+    if [[ -f "${COORD_DIR}/abort" ]]; then
+      echo "[multinode-30b][FATAL] B:head saw abort from A:head while waiting for go_b" >&2
+      exit 1
+    fi
+    if (( waited >= 14400 )); then
+      echo "[multinode-30b][FATAL] B:head timed out waiting for ${COORD_DIR}/go_b" >&2
+      exit 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+
+  RC_B=0
+  run_job "job-b" "${HEAD_B_IP}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" || RC_B=$?
+  echo "[multinode-30b] B:head finished job-b exit_b=${RC_B}"
+  printf 'RC_B=%d\n' "${RC_B}" > "${COORD_DIR}/job_b_done.tmp" && mv -f "${COORD_DIR}/job_b_done.tmp" "${COORD_DIR}/job_b_done"
+  JOB_B_DONE_WRITTEN=1
+  sleep 2
+  exit "${RC_B}"
+fi
+
+# ------------------------------------------------------------------ #
+# RANK=0 (shared:head or A:head): Orchestrate NexScheduler + Ray + Jobs
+# ------------------------------------------------------------------ #
+mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
+SCHED_PID=""
+A_DONE_NORMAL=0
+cleanup() {
+  if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" && -d "${COORD_DIR}" ]]; then
+    if [[ "${A_DONE_NORMAL}" -eq 0 ]]; then
+      touch "${COORD_DIR}/abort" 2>/dev/null || true
+    else
+      rm -rf "${COORD_DIR}" 2>/dev/null || true
+    fi
+  fi
+  echo "[multinode-30b] Cleaning up NexScheduler and Ray-A ..."
+  if [[ -n "${SCHED_PID}" ]]; then
+    kill "${SCHED_PID}" 2>/dev/null || true
+  fi
+  ray stop --force >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]]; then
+  mkdir -p "${COORD_DIR}"
+  rm -f "${COORD_DIR}/abort" "${COORD_DIR}/go_b" "${COORD_DIR}/job_b_done" "${COORD_DIR}/ray_b_ready" "${COORD_DIR}/env.sh"
+  printf 'OUT_DIR=%q\nEXP_TAG=%q\n' "${OUT_DIR}" "${EXP_TAG}" > "${COORD_DIR}/env.sh.tmp"
+  mv -f "${COORD_DIR}/env.sh.tmp" "${COORD_DIR}/env.sh"
+fi
+
+if [[ "${MY_ROLE}" == "shared:head" ]]; then
+  echo "[multinode-30b] Starting Ray-A head (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) on shared train head ${MY_IP} ..."
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+    --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
+else
+  echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_IP}:${RAY_PORT_A} ..."
+  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
+    --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
+fi
+
+# Wait until both Ray-A and Ray-B clusters have all expected nodes (and labels) joined.
+wait_for_ray_nodes "${HEAD_A_IP}:${RAY_PORT_A}" "${EXPECTED_NODES_PER_JOB}" 600
+if [[ "${HEAD_A_IDX}" -eq "${HEAD_B_IDX}" ]]; then
+  wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  wait_for_ray_nodes "${HEAD_B_IP}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
+else
+  # Ray-B head runs on a separate pod; wait for B:head's local readiness marker.
+  waited=0
+  while [[ ! -f "${COORD_DIR}/ray_b_ready" ]]; do
+    if [[ -f "${COORD_DIR}/job_b_done" ]]; then
+      echo "[multinode-30b][FATAL] B:head failed before Ray-B became ready" | tee -a "${OUT_DIR}/boot.log" >&2
+      exit 1
+    fi
+    if (( waited % 15 == 0 )); then
+      echo "[multinode-30b] Waiting for remote Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) to report ${EXPECTED_NODES_PER_JOB} ready nodes ..." | tee -a "${OUT_DIR}/boot.log"
+    fi
+    if (( waited >= 600 )); then
+      echo "[multinode-30b][FATAL] Timed out waiting for remote Ray-B head ${HEAD_B_IP}:${RAY_PORT_B}" | tee -a "${OUT_DIR}/boot.log" >&2
+      exit 1
+    fi
+    sleep 3
+    waited=$((waited + 3))
+  done
+  echo "[multinode-30b] Remote Ray-B (${HEAD_B_IP}:${RAY_PORT_B}) reported ready with ${EXPECTED_NODES_PER_JOB}/${EXPECTED_NODES_PER_JOB} nodes"
+fi
+
+SCHED_IP="$(resolve_ip "${SCHED_HOST}")"
+
+if [[ "${EXP_MODE}" == "shared" ]]; then
+  pkill -f "src\.api\.api_server.*--port ${SCHED_PORT}" 2>/dev/null || true
+  sleep 1
+  (
+    cd "${SCHED_DIR}"
+    exec env \
+      NEXSCHEDULER_USE_SHAREGROUP=1 \
+      NEXSCHEDULER_PHASE_POOL_GPUS="${TRAIN_POOL_GPUS}" \
+      NEXSCHEDULER_HRRS_SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT}" \
+      NEXSCHEDULER_SCHEDULING_POLICY="${SCHED_POLICY}" \
+      python3 -m src.api.api_server --host 0.0.0.0 --port "${SCHED_PORT}"
+  ) > "${OUT_DIR}/scheduler.log" 2>&1 &
+  SCHED_PID=$!
+
+  for i in $(seq 1 60); do
+    if curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/health" >/dev/null 2>&1; then
+      echo "[multinode-30b] NexScheduler healthy after ${i}s"
+      break
+    fi
+    sleep 1
+  done
+
+  if [[ "${WAN_POOL_SLOTS}" -gt 0 ]]; then
+    POOLS_JSON="{\"train\": ${TRAIN_POOL_GPUS}, \"wan\": ${WAN_POOL_SLOTS}}"
+  else
+    POOLS_JSON="{\"train\": ${TRAIN_POOL_GPUS}}"
+  fi
+  curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${SCHED_PORT}/phase/configure" \
+    -H "Content-Type: application/json" \
+    -d "{\"total_gpus\": ${TRAIN_POOL_GPUS}, \"pools\": ${POOLS_JSON}, \"scheduling_policy\": \"${SCHED_POLICY}\", \"switch_cost_weight\": ${SWITCH_COST_WEIGHT}, \"reset\": true}" \
+    | tee "${OUT_DIR}/configure.json"
+  echo ""
+  SCHED_URL="http://${SCHED_IP}:${SCHED_PORT}"
+fi
+
 T_START=$(date +%s)
 RC_A=0
 RC_B=0
 
-if [[ "${EXP_MODE}" == "job_serial" ]]; then
+if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]]; then
+  # Remote Ray-B head executes job-b locally; master executes job-a on Ray-A.
+  if [[ "${EXP_MODE}" == "job_serial" ]]; then
+    run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
+    touch "${COORD_DIR}/go_b"
+  else
+    touch "${COORD_DIR}/go_b"
+    run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
+  fi
+  echo "[multinode-30b] Waiting for remote job-b on ${HEAD_B_IP} to complete ..."
+  while [[ ! -f "${COORD_DIR}/job_b_done" ]]; do
+    sleep 3
+  done
+  # shellcheck disable=SC1091
+  source "${COORD_DIR}/job_b_done"
+elif [[ "${EXP_MODE}" == "job_serial" ]]; then
   run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
   run_job "job-b" "${HEAD_B_IP}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" || RC_B=$?
 else
@@ -716,6 +830,8 @@ else
   wait "${PID_A}" || RC_A=$?
   wait "${PID_B}" || RC_B=$?
 fi
+
+A_DONE_NORMAL=1
 
 T_END=$(date +%s)
 WALL_S=$((T_END - T_START))
