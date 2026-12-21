@@ -118,6 +118,58 @@ def test_tensor_count_sweep(tmp_path):
     assert original == dest.read_bytes()
 
 
+def test_parallel_matches_serial(tmp_path):
+    dest = tmp_path / "parallel.csv"
+    command = [
+        sys.executable,
+        str(COUNT_SCRIPT),
+        "--total-mib",
+        "1",
+        "--counts",
+        "4",
+        "8",
+        "--workers",
+        "1",
+        "2",
+        "4",
+        "--rates",
+        "0.01",
+        "1",
+        "--warmup",
+        "1",
+        "--repeats",
+        "2",
+        "--output",
+        str(dest),
+    ]
+    result = subprocess.run(command, check=True, text=True, capture_output=True, cwd=tmp_path)
+    assert "workers=4" in result.stdout
+    with dest.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 2 * 3 * 2 * 2 * 2
+    cases = {}
+    for row in rows:
+        key = tuple(row[k] for k in ("pattern", "target_rate", "tensor_count", "repeat"))
+        cases.setdefault(key, {})[row["workers"]] = tuple(
+            row[k] for k in ("wire_bytes", "raw_tensors", "changed_elements")
+        )
+        assert row["verified_bitwise"] == "1"
+        assert float(row["codec_wall_seconds"]) == pytest.approx(
+            float(row["encode_wall_seconds"]) + float(row["decode_wall_seconds"])
+        )
+    for group in cases.values():
+        assert set(group) == {"1", "2", "4"}
+        assert len(set(group.values())) == 1
+
+
+@pytest.mark.parametrize("workers", [["2"], ["0", "1"], ["1", "1"], ["1", "8"]])
+def test_invalid_workers(tmp_path, workers):
+    dest = tmp_path / "invalid.csv"
+    command = [sys.executable, str(COUNT_SCRIPT), "--counts", "4", "--workers", *workers, "--output", str(dest)]
+    assert subprocess.run(command, cwd=tmp_path).returncode != 0
+    assert not dest.exists()
+
+
 def test_partition_requires_whole_elements(tmp_path):
     dest = tmp_path / "invalid.csv"
     command = [sys.executable, str(COUNT_SCRIPT), "--total-mib", "1", "--counts", "3", "--output", str(dest)]

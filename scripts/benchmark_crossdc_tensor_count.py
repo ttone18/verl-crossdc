@@ -17,6 +17,9 @@ import argparse
 import csv
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from itertools import product
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -25,16 +28,26 @@ import numpy as np
 from benchmark_crossdc_delta import decode_wire, encode_wire, make_pair
 
 
-def measure_partition(old, new, count):
-    """Time two serial passes; exclude slicing, verification, metrics and output I/O."""
+def _encode(pair):
+    return encode_wire(pair[0], pair[1], "tile_uint16")
+
+
+def _decode(encoded, pair):
+    return decode_wire(*encoded, pair[0])
+
+
+def measure_partition(old, new, count, pool=None):
+    """Time distinct encode and decode passes; only parallelize independent tensors."""
     width = len(old) // count
     # Force independent byte buffers even for a single tensor: bytes[:] aliases its input.
     before, after = memoryview(old), memoryview(new)
     inputs = [(before[i : i + width].tobytes(), after[i : i + width].tobytes()) for i in range(0, len(old), width)]
+    # Keep the 1-worker baseline pool-free. Ordered map pairs each result with its own base.
+    run = pool.map if pool is not None else map
     start = perf_counter()
-    encoded = [encode_wire(a, b, "tile_uint16") for a, b in inputs]
+    encoded = list(run(_encode, inputs))
     sent = perf_counter()
-    outputs = [decode_wire(codec, body, a) for (codec, body), (a, _) in zip(encoded, inputs, strict=True)]
+    outputs = list(run(_decode, encoded, inputs))
     done = perf_counter()
     for i, (out, (_, expected)) in enumerate(zip(outputs, inputs, strict=True)):
         if out != expected:
@@ -53,7 +66,16 @@ def measure_partition(old, new, count):
 
 
 def sweep(args, stream):
-    """Reuse each old/new pair for all counts and rotate order across repeats."""
+    """Pool lifetimes span all cases; no worker startup in warmed measurements."""
+    with ExitStack() as stack:
+        pools = {1: None}
+        for workers in args.workers:
+            if workers > 1:
+                pools[workers] = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+        _run_cases(args, stream, pools)
+
+
+def _run_cases(args, stream, pools):
     writer = None
     order = np.random.default_rng(args.seed)
     for rate in args.rates:
@@ -75,23 +97,28 @@ def sweep(args, stream):
             )
             samples = defaultdict(list)
             for repeat in range(-args.warmup, args.repeats):
-                counts = list(args.counts)
-                order.shuffle(counts)
-                for sequence, count in enumerate(counts):
-                    result = measure_partition(old, new, count)
+                cases = list(product(args.counts, args.workers))
+                order.shuffle(cases)
+                for sequence, (count, workers) in enumerate(cases):
+                    result = measure_partition(old, new, count, pools[workers])
                     if repeat < 0:
                         continue
-                    row = {**case, "repeat": repeat, "sequence": sequence, **result}
+                    row = {**case, "repeat": repeat, "sequence": sequence, "workers": workers, **result}
                     if writer is None:
                         writer = csv.DictWriter(stream, fieldnames=list(row))
                         writer.writeheader()
                     writer.writerow(row)
-                    samples[count].append(result["codec_wall_seconds"])
+                    samples[count, workers].append(result)
                 stream.flush()
-            for count in args.counts:
+            for count, workers in product(args.counts, args.workers):
+                parts = []
+                for stage in ("encode", "decode", "codec"):
+                    key = stage + "_wall_seconds"
+                    baseline = median(item[key] for item in samples[count, 1])
+                    elapsed = median(item[key] for item in samples[count, workers])
+                    parts.append(f"{stage}={elapsed * 1000:.3f}ms ({baseline / elapsed:.2f}x)")
                 print(
-                    f"{args.total_mib} MiB {pattern} {rate:.3%} n={count}: "
-                    f"median={median(samples[count]) * 1000:.3f} ms",
+                    f"{args.total_mib} MiB {pattern} {rate:.3%} n={count} workers={workers}: " + " ".join(parts),
                     flush=True,
                 )
             del old, new
@@ -103,6 +130,13 @@ def main():
     parser.add_argument("--counts", nargs="+", type=int, default=[1, 4, 16, 128, 512, 1024, 2048, 4096, 8192])
     parser.add_argument("--rates", type=float, nargs="+", default=[0.0, 0.01])
     parser.add_argument("--patterns", nargs="+", choices=("uniform", "clustered"), default=["uniform", "clustered"])
+    parser.add_argument(
+        "--workers",
+        type=int,
+        nargs="+",
+        default=[1],
+        help="CPU threads per pass; include 1 for the serial baseline and do not exceed the smallest tensor count",
+    )
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
@@ -114,8 +148,10 @@ def main():
         parser.error("counts must be positive divisors of the BF16 element count")
     if not all(0 <= d <= 1 for d in args.rates):
         parser.error("rates must be fractions in [0, 1]")
-    if any(len(set(v)) != len(v) for v in (args.rates, args.patterns, args.counts)):
-        parser.error("duplicate rates, patterns or counts")
+    if 1 not in args.workers or min(args.workers) < 1 or max(args.workers) > min(args.counts):
+        parser.error("include --workers 1 as baseline and use at most one worker per tensor")
+    if any(len(set(v)) != len(v) for v in (args.rates, args.patterns, args.counts, args.workers)):
+        parser.error("duplicate rates, patterns, counts or workers")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     try:
         with args.output.open("x", encoding="utf-8", newline="") as stream:

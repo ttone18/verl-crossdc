@@ -82,6 +82,28 @@ cache effects and the number of tile and tensor headers can all vary with splitt
 do not automatically interpret the time difference as a constant per-tensor cost.
 `wire_bytes` is the sum of selected payload lengths, not HTTP bytes.
 
+**Tile16 CPU thread scaling** (no network, accelerator, model or training required):
+
+```bash
+python3 scripts/benchmark_crossdc_tensor_count.py \
+    --total-mib 336 --counts 16 --workers 1 2 4 8 16 \
+    --rates 0.005 0.01 0.02 0.05 --patterns uniform clustered \
+    --seed 2026 --warmup 2 --repeats 5 --output tile16_workers_336.csv
+```
+
+This produces 200 measured rows with 16 independent 21 MiB BF16 tensors per
+pass. For a 32-thread run use `--total-mib 672 --counts 32 --workers 1 2 4 8 16 32`
+and a new output file (240 rows). Allow several GiB of free host memory.
+One worker runs serially without a pool. Larger values use persistent Python
+thread pools, one task per tensor; each repeat shuffles (count, workers) pairs.
+Keep 1 in `--workers` and do not exceed the smallest tensor count. Timings include
+task scheduling. Pool creation is outside the timer; use warm-ups for lazy startup.
+Each stage's printed speedup divides its serial median by the corresponding
+parallel median on the same input. CSV times cover **all** tensors in that pass.
+Divide by tensor count for amortized cost, not individual request latency.
+Encoding and decoding run consecutively, not as a pipeline. This tests achievable
+CPU concurrency only; a thread is not a rank and speedup is not assumed linear.
+
 **Optional training runs** require an isolated Ascend allocation, the existing
 NexScheduler setup and the model/data paths in
 `examples/ascend_extras/run_separate_async_crossdc_e2e.sh`. This existing launcher
