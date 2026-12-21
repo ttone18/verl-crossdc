@@ -329,11 +329,97 @@ echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${R
 echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} sync_holds_train=${SYNC_HOLDS_TRAIN} offload_policy=${OFFLOAD_POLICY} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B} nA=${ROLLOUT_N_A} nB=${ROLLOUT_N_B}"
 echo "[multinode-30b] data: trainA=${TRAIN_FILE_A} valA=${VAL_FILE_A} trainB=${TRAIN_FILE_B} valB=${VAL_FILE_B}"
 
+is_ipv4() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# Rendezvous dir on shared FS for split_exclusive (where Ray-B head lives on a
+# separate pod from master, so job-b's Ray driver must execute on B:head).
+# Key strictly by DNS-independent strings (MASTER_ADDR, EXP_MODE, node indices)
+# so A:head and B:head always agree even if DNS resolution behaves differently.
+COORD_KEY="$(printf '%s_%s_h%s_b%s' "${MASTER_ADDR:-${HEAD_A_HOST}}" "${EXP_MODE}" "${HEAD_A_IDX}" "${HEAD_B_IDX}" | tr -c 'A-Za-z0-9._-' '_')"
+COORD_DIR="${EXP_BASE_DIR}/.coord_${COORD_KEY}"
+
+get_self_ip() {
+  python3 - "${1:-}" <<'PY' 2>/dev/null || true
+import socket, subprocess, sys
+peer = sys.argv[1]
+try:
+    hn = socket.gethostname()
+    for cand in (hn, hn.split(".", 1)[0]):
+        ip = socket.gethostbyname(cand)
+        if ip and not ip.startswith("127."):
+            print(ip)
+            raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    target = peer if (peer and all(ch.isdigit() or ch == "." for ch in peer)) else "10.0.0.1"
+    s.connect((target, 80))
+    ip = s.getsockname()[0]
+    s.close()
+    if ip and not ip.startswith("127."):
+        print(ip)
+        raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+try:
+    for ip in subprocess.check_output(["hostname", "-I"], text=True).strip().split():
+        if "." in ip and not ip.startswith("127."):
+            print(ip)
+            raise SystemExit(0)
+except Exception:
+    pass
+PY
+}
+
+resolve_ip() {
+  local host="$1"
+  python3 - "${host}" <<'PY' 2>/dev/null || echo "${host}"
+import socket, sys, time
+host = sys.argv[1]
+cands = [host]
+if "." in host:
+    short = host.split(".", 1)[0]
+    if short and short != host:
+        cands.append(short)
+for attempt in range(5):
+    for cand in cands:
+        try:
+            ip = socket.gethostbyname(cand)
+            if ip:
+                print(ip)
+                raise SystemExit(0)
+        except Exception:
+            pass
+    if attempt < 4:
+        time.sleep(1)
+print(host)
+PY
+}
+
 wait_for_tcp_port() {
-  local host="$1" port="$2" timeout="${3:-600}" waited=0
-  local ip
-  ip="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "${host}" 2>/dev/null || echo "${host}")"
-  while ! python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); s.close()" "${ip}" "${port}" 2>/dev/null; do
+  local host="$1" port="$2" timeout="${3:-600}" hint_file="${4:-}" waited=0
+  local ip=""
+  while true; do
+    if [[ -n "${hint_file}" && -s "${hint_file}" ]]; then
+      local _hint
+      _hint="$(tr -d '[:space:]' < "${hint_file}" 2>/dev/null || true)"
+      if is_ipv4 "${_hint}"; then
+        ip="${_hint}"
+      fi
+    fi
+    if ! is_ipv4 "${ip}"; then
+      ip="$(resolve_ip "${host}")"
+    fi
+    if python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); s.close()" "${ip}" "${port}" 2>/dev/null; then
+      return 0
+    fi
     if (( waited >= timeout )); then
       echo "[multinode-30b][FATAL] Timed out waiting for ${host}(${ip}):${port}" >&2
       return 1
@@ -343,14 +429,29 @@ wait_for_tcp_port() {
   done
 }
 
-resolve_ip() {
-  python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$1" 2>/dev/null || echo "$1"
-}
-
 HEAD_A_IP="$(resolve_ip "${HEAD_A_HOST}")"
 HEAD_B_IP="$(resolve_ip "${HEAD_B_HOST}")"
 MY_IP="$(resolve_ip "${HOST}")"
+if ! is_ipv4 "${MY_IP}"; then
+  _self_fb="$(get_self_ip "${HEAD_A_IP}")"
+  [[ -n "${_self_fb}" ]] && MY_IP="${_self_fb}"
+fi
+if ! is_ipv4 "${HEAD_A_IP}" && [[ "${NODE_INDEX}" -eq "${HEAD_A_IDX}" ]] && is_ipv4 "${MY_IP}"; then
+  HEAD_A_IP="${MY_IP}"
+fi
+if ! is_ipv4 "${HEAD_B_IP}" && [[ "${NODE_INDEX}" -eq "${HEAD_B_IDX}" ]] && is_ipv4 "${MY_IP}"; then
+  HEAD_B_IP="${MY_IP}"
+fi
+for _nip in "${MY_IP}" "${HEAD_A_IP}" "${HEAD_B_IP}"; do
+  if is_ipv4 "${_nip}"; then
+    case ",${NO_PROXY}," in
+      *",${_nip},"*) ;;
+      *) export NO_PROXY="${_nip},${NO_PROXY}" no_proxy="${_nip},${no_proxy}" ;;
+    esac
+  fi
+done
 echo "[multinode-30b] resolved IPs: self=${MY_IP} headA=${HEAD_A_IP} headB=${HEAD_B_IP}"
+[[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]] && echo "[multinode-30b] COORD_DIR=${COORD_DIR}"
 
 # ------------------------------------------------------------------ #
 # Worker nodes and head Ray services
@@ -444,20 +545,28 @@ fi
 if [[ "${MY_ROLE}" == "B:rollout" ]]; then
   mkdir -p "${RAY_TMP_B}"
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} (rollout node) ..."
-  wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600 "${COORD_DIR}/head_b_ip"
+  if ! is_ipv4 "${HEAD_B_IP}" && [[ -s "${COORD_DIR}/head_b_ip" ]]; then
+    HEAD_B_IP="$(tr -d '[:space:]' < "${COORD_DIR}/head_b_ip")"
+    export NO_PROXY="${HEAD_B_IP},${NO_PROXY}" no_proxy="${HEAD_B_IP},${no_proxy}"
+  fi
   run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
 fi
 
 if [[ "${MY_ROLE}" == "A:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-A head ${HEAD_A_IP}:${RAY_PORT_A} ..."
-  wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
+  wait_for_tcp_port "${HEAD_A_HOST}" "${RAY_PORT_A}" 600
   run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
 fi
 
 if [[ "${MY_ROLE}" == "B:worker" ]]; then
   echo "[multinode-30b] Waiting for Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} ..."
-  wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  wait_for_tcp_port "${HEAD_B_HOST}" "${RAY_PORT_B}" 600 "${COORD_DIR}/head_b_ip"
+  if ! is_ipv4 "${HEAD_B_IP}" && [[ -s "${COORD_DIR}/head_b_ip" ]]; then
+    HEAD_B_IP="$(tr -d '[:space:]' < "${COORD_DIR}/head_b_ip")"
+    export NO_PROXY="${HEAD_B_IP},${NO_PROXY}" no_proxy="${HEAD_B_IP},${no_proxy}"
+  fi
   run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --num-cpus="${CPUS_PER_RAY}" --block
 fi
 
@@ -474,11 +583,6 @@ if [[ "${EXP_MODE}" != "shared" ]]; then
   TRAINER_MODE="separate_async"
 fi
 SCHED_URL=""
-
-# Rendezvous dir on shared FS for split_exclusive (where Ray-B head lives on a
-# separate pod from master, so job-b's Ray driver must execute on B:head).
-COORD_KEY="$(printf '%s_%s_%s' "${MASTER_ADDR:-${HEAD_A_HOST}}" "${EXP_MODE}" "${HEAD_B_IP}" | tr -c 'A-Za-z0-9._-' '_')"
-COORD_DIR="${EXP_BASE_DIR}/.coord_${COORD_KEY}"
 
 wait_for_ray_nodes() {
   local addr="$1" need="$2" timeout="${3:-600}" waited=0
@@ -642,9 +746,16 @@ if [[ "${MY_ROLE}" == "B:head" ]]; then
   trap cleanup_b EXIT
 
   echo "[multinode-30b] Starting Ray-B head on ${HEAD_B_IP}:${RAY_PORT_B} ..."
-  "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
+  if is_ipv4 "${MY_IP}"; then
+    printf '%s\n' "${MY_IP}" > "${COORD_DIR}/head_b_ip.tmp" && mv -f "${COORD_DIR}/head_b_ip.tmp" "${COORD_DIR}/head_b_ip"
+  fi
+  if ! "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
-    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
+    --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >"${COORD_DIR}/ray_b_head.log" 2>&1; then
+    echo "[multinode-30b][FATAL] Ray-B ray start --head failed:" >&2
+    cat "${COORD_DIR}/ray_b_head.log" >&2 || true
+    exit 1
+  fi
 
   # Sync OUT_DIR and EXP_TAG from A:head (master) via shared filesystem.
   waited=0
@@ -666,7 +777,7 @@ if [[ "${MY_ROLE}" == "B:head" ]]; then
 
   # Wait locally for Ray-B nodes (driver runs on B:head, a member of Ray-B).
   wait_for_ray_nodes "${HEAD_B_IP}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
-  touch "${COORD_DIR}/ray_b_ready"
+  printf '%s:%s\n' "${MY_IP}" "${RAY_PORT_B}" > "${COORD_DIR}/ray_b_ready.tmp" && mv -f "${COORD_DIR}/ray_b_ready.tmp" "${COORD_DIR}/ray_b_ready"
 
   # Wait for A:head's go signal (immediate in split_exclusive, after job-a in job_serial).
   waited=0
@@ -716,7 +827,9 @@ trap cleanup EXIT
 
 if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]]; then
   mkdir -p "${COORD_DIR}"
-  rm -f "${COORD_DIR}/abort" "${COORD_DIR}/go_b" "${COORD_DIR}/job_b_done" "${COORD_DIR}/ray_b_ready" "${COORD_DIR}/env.sh"
+  # Do NOT delete head_b_ip, ray_b_ready, ray_b_head.log, or job_b_done here:
+  # B:head may have already written them before A:head finishes startup.
+  rm -f "${COORD_DIR}/abort" "${COORD_DIR}/go_b"
   printf 'OUT_DIR=%q\nEXP_TAG=%q\n' "${OUT_DIR}" "${EXP_TAG}" > "${COORD_DIR}/env.sh.tmp"
   mv -f "${COORD_DIR}/env.sh.tmp" "${COORD_DIR}/env.sh"
 fi
@@ -746,19 +859,37 @@ else
   waited=0
   while [[ ! -f "${COORD_DIR}/ray_b_ready" ]]; do
     if [[ -f "${COORD_DIR}/job_b_done" ]]; then
-      echo "[multinode-30b][FATAL] B:head failed before Ray-B became ready" | tee -a "${OUT_DIR}/boot.log" >&2
+      echo "[multinode-30b][FATAL] B:head failed before Ray-B became ready (${COORD_DIR}):" | tee -a "${OUT_DIR}/boot.log" >&2
+      cat "${COORD_DIR}/job_b_done" 2>/dev/null | tee -a "${OUT_DIR}/boot.log" >&2 || true
+      [[ -f "${COORD_DIR}/ray_b_head.log" ]] && tail -n 40 "${COORD_DIR}/ray_b_head.log" | tee -a "${OUT_DIR}/boot.log" >&2 || true
       exit 1
     fi
+    if ! is_ipv4 "${HEAD_B_IP}" && [[ -s "${COORD_DIR}/head_b_ip" ]]; then
+      _hb_hint="$(tr -d '[:space:]' < "${COORD_DIR}/head_b_ip" 2>/dev/null || true)"
+      if is_ipv4 "${_hb_hint}"; then
+        HEAD_B_IP="${_hb_hint}"
+      fi
+    fi
     if (( waited % 15 == 0 )); then
-      echo "[multinode-30b] Waiting for remote Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) to report ${EXPECTED_NODES_PER_JOB} ready nodes ..." | tee -a "${OUT_DIR}/boot.log"
+      _cfiles="$(ls -1 "${COORD_DIR}" 2>/dev/null | tr '\n' ',' || true)"
+      echo "[multinode-30b] Waiting for remote Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) to report ${EXPECTED_NODES_PER_JOB} ready nodes (coord_files=${_cfiles:-none}) ..." | tee -a "${OUT_DIR}/boot.log"
     fi
     if (( waited >= 600 )); then
-      echo "[multinode-30b][FATAL] Timed out waiting for remote Ray-B head ${HEAD_B_IP}:${RAY_PORT_B}" | tee -a "${OUT_DIR}/boot.log" >&2
+      echo "[multinode-30b][FATAL] Timed out waiting for remote Ray-B head ${HEAD_B_IP}:${RAY_PORT_B} (COORD_DIR=${COORD_DIR})" | tee -a "${OUT_DIR}/boot.log" >&2
+      ls -la "${COORD_DIR}" 2>&1 | tee -a "${OUT_DIR}/boot.log" >&2 || true
+      if is_ipv4 "${HEAD_B_IP}"; then
+        python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3); s.close(); print('TCP_PROBE_OK')" "${HEAD_B_IP}" "${RAY_PORT_B}" 2>&1 | tee -a "${OUT_DIR}/boot.log" >&2 || true
+      fi
+      [[ -f "${COORD_DIR}/ray_b_head.log" ]] && tail -n 40 "${COORD_DIR}/ray_b_head.log" | tee -a "${OUT_DIR}/boot.log" >&2 || true
       exit 1
     fi
     sleep 3
     waited=$((waited + 3))
   done
+  if ! is_ipv4 "${HEAD_B_IP}" && [[ -s "${COORD_DIR}/head_b_ip" ]]; then
+    _hb_hint="$(tr -d '[:space:]' < "${COORD_DIR}/head_b_ip" 2>/dev/null || true)"
+    is_ipv4 "${_hb_hint}" && HEAD_B_IP="${_hb_hint}"
+  fi
   echo "[multinode-30b] Remote Ray-B (${HEAD_B_IP}:${RAY_PORT_B}) reported ready with ${EXPECTED_NODES_PER_JOB}/${EXPECTED_NODES_PER_JOB} nodes"
 fi
 
