@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import asyncio
+import csv
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+from verl.checkpoint_engine import base
 from verl.checkpoint_engine.base import CheckpointEngineWorker
 from verl.workers.engine_workers import ActorRolloutRefWorker
 
@@ -96,3 +99,51 @@ def test_checkpoint_worker_passes_global_steps_to_receive_and_rollout_update():
     assert checkpoint_engine.received_global_steps == 17
     assert server_adapter.global_steps == 17
     assert [name for name, _tensor in server_adapter.weights] == ["w"]
+
+
+def test_http_manager_writes_one_profile_per_step(tmp_path, monkeypatch):
+    output = tmp_path / "sync.csv"
+    manager = base.CheckpointEngineManager.__new__(base.CheckpointEngineManager)
+    manager.backend = "crossdc_http"
+    options = dict(profile=True, profile_csv=str(output), enable_delta=True, delta_codec="tile_uint16")
+    manager.config = SimpleNamespace(engine_kwargs={"crossdc_http": options})
+    manager.replicas = [SimpleNamespace(workers=[object(), object()])]
+    for name in (
+        "abort_replicas",
+        "release_kv_cache_replicas",
+        "resume_kv_cache_replicas",
+        "resume_generation_replicas",
+    ):
+        setattr(manager, name, AsyncMock())
+    manager.build_process_group = Mock()
+    manager.actor_wg = Mock(world_size=2)
+    manager.actor_wg.update_weights.return_value = [{"crossdc_http/raw_mb": 1.5}, {}]
+    manager.actor_wg.execute_checkpoint_engine.return_value = []
+    rollout = Mock(world_size=2)
+    rollout.update_weights.return_value = [dict(decode_seconds=0.5), dict(decode_seconds=0.75)]
+    rollout.execute_checkpoint_engine.return_value = []
+    monkeypatch.setattr(base, "RayWorkerGroup", Mock(return_value=rollout))
+    monkeypatch.setattr(base, "RayClassWithInitArgs", Mock())
+    monkeypatch.setattr(base.ray, "get", lambda results: results)
+    for step in (0, 1):
+        metrics = asyncio.run(base.CheckpointEngineManager.update_weights.__wrapped__(manager, global_steps=step))
+        assert metrics["crossdc_http/max_decode_seconds"] == 0.75
+        assert metrics["crossdc_http/e2e_sync_seconds"] > 0
+    options["profile"] = False
+    metrics = asyncio.run(base.CheckpointEngineManager.update_weights.__wrapped__(manager, global_steps=2))
+    assert metrics == {"crossdc_http/raw_mb": 1.5}
+    with output.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["step"] for r in rows] == ["0", "1"]
+    assert rows[0]["codec"] == "tile_uint16"
+    assert rows[0]["raw_mb"] == "1.5"
+    assert rows[1]["max_decode_seconds"] == "0.75"
+
+
+def test_http_worker_returns_adapter_window_with_receiver_stats():
+    engine = _FakeCheckpointEngine()
+    engine.receive_stats = {"queue_wait_seconds": 0.0}
+    worker = SimpleNamespace(checkpoint_engine=engine, server_adapter=_FakeServerAdapter())
+    result = asyncio.run(CheckpointEngineWorker.update_weights.__wrapped__(worker, global_steps=3))
+    assert result["queue_wait_seconds"] == 0
+    assert result["engine_update_seconds"] > 0

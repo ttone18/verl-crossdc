@@ -99,6 +99,7 @@ FORWARD_MODE="${FORWARD_MODE:-tree}"
 ENABLE_DELTA="${ENABLE_DELTA:-False}"
 DELTA_CODEC="${DELTA_CODEC:-overwrite_zlib}"
 BW_MBPS="${BW_MBPS:-0.0}"
+CROSSDC_PROFILE="${CROSSDC_PROFILE:-False}"
 
 # Default 4-node TaaS §6.2 faithful shared-training-pool layout (SHARED_TRAIN_POOL=1):
 #   - RANK 0..T-1: shared physical training pool (both Ray-A and Ray-B join with
@@ -679,6 +680,9 @@ run_job() {
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.forward_mode="${FORWARD_MODE}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.enable_delta="${ENABLE_DELTA}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.delta_codec="${DELTA_CODEC}" \
+      +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile="${CROSSDC_PROFILE}" \
+      +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.count_changes="${CROSSDC_COUNT_CHANGES:-False}" \
+      +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile_csv="${OUT_DIR}/${job_id}_sync.csv" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.bandwidth_limit_mbps="${BW_MBPS}" \
       ray_kwargs.ray_init.address="${ray_addr}" \
       ray_kwargs.ray_init.namespace="${job_id}" \

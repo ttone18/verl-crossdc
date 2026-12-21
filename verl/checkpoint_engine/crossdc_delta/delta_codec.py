@@ -58,6 +58,9 @@ import hashlib
 import json
 import struct
 import zlib
+from time import perf_counter
+
+from .profile import add, finish
 
 try:
     import numpy as _np
@@ -101,9 +104,7 @@ def parse_safetensors_header(blob: bytes) -> tuple[bytes, dict[str, tuple[int, i
         raise ValueError("safetensors blob too short for header length prefix")
     header_len = struct.unpack("<Q", blob[:8])[0]
     if len(blob) < 8 + header_len:
-        raise ValueError(
-            f"safetensors blob truncated: need {8 + header_len} header bytes, got {len(blob)}"
-        )
+        raise ValueError(f"safetensors blob truncated: need {8 + header_len} header bytes, got {len(blob)}")
     header_bytes = blob[8 : 8 + header_len]
     header = json.loads(header_bytes)
     offsets: dict[str, tuple[int, int]] = {}
@@ -138,7 +139,7 @@ def _changed_runs(old: bytes, new: bytes, merge_gap: int) -> list[tuple[int, int
         splits = np.nonzero(np.diff(idx) > merge_gap)[0]
         starts = [int(idx[0])] + [int(idx[s + 1]) for s in splits]
         ends = [int(idx[s]) for s in splits] + [int(idx[-1])]
-        return [(s, e - s + 1) for s, e in zip(starts, ends)]
+        return [(s, e - s + 1) for s, e in zip(starts, ends, strict=True)]
     except ImportError:
         pass
 
@@ -164,7 +165,7 @@ def _changed_runs(old: bytes, new: bytes, merge_gap: int) -> list[tuple[int, int
     return merged
 
 
-def encode_tensor(old: bytes | None, new: bytes, *, merge_gap: int = DEFAULT_MERGE_GAP) -> bytes:
+def encode_tensor(old: bytes | None, new: bytes, *, merge_gap: int = DEFAULT_MERGE_GAP, stats=None) -> bytes:
     """Encode ``new`` as a delta against ``old``.
 
     Emits a FULL artifact when there is no base (``old is None``) or the byte length
@@ -178,13 +179,20 @@ def encode_tensor(old: bytes | None, new: bytes, *, merge_gap: int = DEFAULT_MER
         # base to delta anyway). Ship the bytes verbatim.
         return MAGIC + bytes([ENC_FULL, COMP_RAW]) + new
 
+    start = perf_counter() if stats is not None else 0.0
     runs = _changed_runs(old, new, merge_gap)
+    start = finish(stats, "diff_seconds", start)
     parts = [struct.pack("<I", len(runs))]
     data_parts = []
     for off, length in runs:
         parts.append(struct.pack("<QQ", off, length))
         data_parts.append(new[off : off + length])
-    body = zlib.compress(b"".join(parts) + b"".join(data_parts))
+    packed = b"".join(parts) + b"".join(data_parts)
+    start = finish(stats, "encode_seconds", start)
+    body = zlib.compress(packed)
+    finish(stats, "compress_seconds", start)
+    add(stats, "metadata_bytes", 10 + 16 * len(runs))
+    add(stats, "value_bytes", len(packed) - 4 - 16 * len(runs))
     return MAGIC + bytes([ENC_OVERWRITE, COMP_ZLIB]) + body
 
 
@@ -232,7 +240,7 @@ def _apply_runs_python(base: bytes, body: bytes, n_runs: int) -> bytes:
     return bytes(buf)
 
 
-def decode_tensor(artifact: bytes, base: bytes | None) -> bytes:
+def decode_tensor(artifact: bytes, base: bytes | None, *, stats=None) -> bytes:
     """Reconstruct the new tensor bytes from ``artifact`` and the ``base`` tensor.
 
     Uses numpy for the OVERWRITE run-application step when available (see
@@ -241,13 +249,16 @@ def decode_tensor(artifact: bytes, base: bytes | None) -> bytes:
     slower) on a host where it's missing. Raises ValueError on a malformed
     artifact or when an OVERWRITE artifact has no base to apply onto.
     """
+    start = perf_counter() if stats is not None else 0.0
     if len(artifact) < 6 or artifact[:4] != MAGIC:
         raise ValueError("not a delta artifact (bad magic)")
     enc = artifact[4]
     comp = artifact[5]
     raw = artifact[6:]
     if comp == COMP_ZLIB:
+        start = finish(stats, "decode_seconds", start)
         body = zlib.decompress(raw)
+        start = finish(stats, "decompress_seconds", start)
     elif comp == COMP_RAW:
         body = raw
     else:
@@ -259,8 +270,12 @@ def decode_tensor(artifact: bytes, base: bytes | None) -> bytes:
     if base is None:
         raise ValueError("OVERWRITE artifact requires a base tensor")
     (n_runs,) = struct.unpack("<I", body[:4])
+    start = finish(stats, "decode_seconds", start)
     if n_runs == 0:
         return base
     if _np is not None:
-        return _apply_runs_numpy(base, body, n_runs, header_bytes=n_runs * 16)
-    return _apply_runs_python(base, body, n_runs)
+        result = _apply_runs_numpy(base, body, n_runs, header_bytes=n_runs * 16)
+    else:
+        result = _apply_runs_python(base, body, n_runs)
+    finish(stats, "apply_seconds", start)
+    return result

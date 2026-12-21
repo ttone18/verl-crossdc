@@ -21,6 +21,91 @@ Checkpoint Engine is an unified abstract layer to synchronize weights between va
 |kimi_ckpt_engine|MOONCAKE+NCCL/HCCL|p2p+broadcast|NVIDIA/Ascend|High|Low: rebuild communication group|Off-policy training<br>- Actor/rollout disaggregated<br>- Save checkpoint each time
 |mooncake|Mooncake Transfer Engine|all_gather+ring p2p|NVIDIA/Ascend|High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Fixed clusters
 
+### Cross-DC HTTP: benchmarking BF16 deltas
+
+`crossdc_http` uses in-memory HTTP buckets. Plain full transfer remains the default.
+`enable_delta=True` selects CPU snapshot deltas (`overwrite_zlib` by default,
+`sparse_element`, `xor_zlib` or `tile_uint16`). Use matching code on both ends.
+The Tile16 experiment still exports tensors through actor rank zero and reconstructs
+full tensors on the receiver. It does **not** fuse optimizer steps or patch live device weights.
+
+**Start here: CPU-only** (Python 3.10+ and NumPy; no model, Ray, network or NPU needed).
+From the repository root:
+
+```bash
+bash scripts/run_crossdc_benchmark.sh micro --sizes-mib 1 4 16 \
+    --rates 0 0.001 0.005 0.01 0.02 0.03 0.05 0.1 \
+    --patterns uniform clustered --warmup 1 --repeats 5 --output codec.csv
+```
+
+Use a new path per run. `--codecs tile_uint16 sparse_element` selects a subset.
+For each case all codecs replay the same seeded synthetic pair. The input is one
+BF16 tensor (MiB, not model parameter count). By default we move exactly
+`round(numel * rate)` distinct elements to adjacent BF16 bit patterns (`--mutation adjacent`).
+`--mutation low-bit` flips only the lowest bit. Positions are uniform or in aligned 256-element
+clusters with a partial last cluster. This controls locality and density; it does
+not model the entropy of actual RL updates. Count changes and verify bitwise
+reconstruction outside both timing windows. Increase size gradually: old and new
+values, temporary indices, and decoded output all consume host RAM.
+
+* One CSV row per measured repeat. Use median `encode_wall_seconds` and
+  `decode_wall_seconds` for the complete CPU codec calls. `wire_codec=raw` means
+  the candidate was not smaller. The raw decoder is a pass-through, not a device load.
+* `metadata_bytes` and `value_bytes` describe the candidate **before** generic
+  compression, including its format header. `candidate_bytes` is after compression,
+  before fallback; `wire_bytes` counts the selected body, excluding HTTP overhead.
+  `compression_ratio` is wire/raw (smaller is better). `overwrite_zlib` uses the
+  zlib default level; `xor_zlib` uses level 1 and the same NumPy XOR path in both runs.
+* `tile_uint16` uses `NX16`, a one-byte tag and a little-endian u64 length
+  (13 bytes total), one u32 per 65,536-element tile, then each tile's sorted u16
+  positions and original two-byte values. A tile with at least half its elements
+  changed uses a `0xffffffff` count and raw values. Thus the candidate takes
+  `13 + 4 * num_tiles + sum(min(4 * changed, 2 * elements))` bytes per tensor.
+  First export, incompatible snapshots, and non-BF16 tensors go raw over HTTP.
+
+**Optional training runs** require an isolated Ascend allocation, the existing
+NexScheduler setup and the model/data paths in
+`examples/ascend_extras/run_separate_async_crossdc_e2e.sh`. This existing launcher
+manages scheduler/Ray processes. The `http` shortcut starts one **single-node** job
+(4 training and 4 rollout NPUs) per invocation; run sequentially. It explicitly
+uses `tree` with `BW_MBPS=0`. It is not a WAN measurement.
+
+```bash
+STEPS=5 bash scripts/run_crossdc_benchmark.sh http full
+STEPS=5 bash scripts/run_crossdc_benchmark.sh http overwrite_zlib
+STEPS=5 bash scripts/run_crossdc_benchmark.sh http tile_uint16
+```
+
+For the existing **multi-node** deployment, use the normal placement and launcher
+on each node, setting `CROSSDC_PROFILE=True FORWARD_MODE=tree BW_MBPS=0` together
+with `ENABLE_DELTA=True DELTA_CODEC=tile_uint16` (or `ENABLE_DELTA=False` for full).
+The manager writes `sync.csv` in the single-node output directory or
+`<job_id>_sync.csv` in the multi-node `OUT_DIR`. Ensure the manager host can write
+this location. Use distinct paths for concurrent jobs. In custom deployments set
+`profile`, `profile_csv` and `count_changes` in `engine_kwargs.crossdc_http`.
+
+**Reading a sync row**
+
+* Exclude initial loads and warm-up. `seed=1` marks the first delta sync. For
+  density diagnostics, add `CROSSDC_COUNT_CHANGES=True` in a separate profiled run.
+  This adds a CPU scan (`count_seconds`). Divide changed counts by `compared_elements`
+  and `compared_bytes` respectively only when those denominators are positive;
+  zero denominators mean unmeasured. Repeated training runs need not produce identical weights.
+* `weight_export_seconds` measures sender iterator wait, not all FSDP preparation.
+  `device_to_cpu_seconds` includes contiguous conversion and host byte materialization.
+  `diff_seconds`, `encode_seconds`, `compress_seconds` are codec substeps.
+  `pack_seconds` covers bucket join and JSON; `bucket_meta_bytes` counts JSON only.
+  `http_post_seconds` includes forwarding ACKs, retries and backpressure. `wire_bytes`
+  counts a logical bucket once, not all physical copies or retries. `effective_mbps`
+  uses the entire sender window and is **not** link capacity.
+* `max_` values are independent receiver maxima. `max_reconstruct_seconds`
+  covers CPU delta reconstruction, including `decode`, `decompress` and `apply`
+  (not vLLM application). `max_cpu_to_device_seconds` only covers explicit transfer
+  in this engine; CPU/SHM adapters may move data later. `max_engine_update_seconds`
+  includes input queue waits and the adapter call. `e2e_sync_seconds` is the
+  manager wall clock from abort through resuming generation, excluding CSV writing.
+  These windows overlap. Never sum them or infer WAN bandwidth from them.
+
 ##### kimi_ckpt_engine detail:
 
 In the kimi_ckpt_engine workflow, the actor first offloads the weights to the CPU, and the rollout creates a sub communication group that includes all the cards for the rollout. Then, using Mooncake transfer engine, these weights are transmitted via P2P to a specific worker in the rollout, followed by a broadcast to all other rollout workers.

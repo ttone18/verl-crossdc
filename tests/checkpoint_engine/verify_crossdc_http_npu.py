@@ -18,7 +18,7 @@ worker groups, registers ``backend="crossdc_http"`` into verl's real
 ``CheckpointEngineManager``, and verifies:
   1. Zero-disk streaming HTTP/TCP weight sync (forward_mode=tree) with bit-exact
      weight verification against the HuggingFace checkpoint.
-  2. Multi-step lossless in-memory XOR+zlib Delta sync (step 1 full seed -> step 2
+  2. Multi-step in-memory delta sync (step 1 full seed -> step 2
      & step 3 delta), reporting wire compression ratio and sync time.
 
 Usage on Ascend 910B (8 cards):
@@ -36,10 +36,10 @@ import os
 import time
 
 import ray
-import torch
 
 from tests.checkpoint_engine.test_utils import create_rollout_worker_group, create_trainer_worker_group
 from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine.crossdc_delta import WIRE_CODECS
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
 from verl.utils.device import get_device_name
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
@@ -68,6 +68,9 @@ async def _run(args: argparse.Namespace) -> None:
                     "delta_codec": args.delta_codec,
                     "bandwidth_limit_mbps": args.bw_mbps,
                     "target_device": "cpu",
+                    "profile": bool(args.profile_csv),
+                    "profile_csv": args.profile_csv,
+                    "count_changes": args.count_changes,
                 }
             },
         )
@@ -113,9 +116,11 @@ def main() -> None:
     ap.add_argument("--enable-delta", action="store_true")
     ap.add_argument(
         "--delta-codec",
-        choices=["overwrite_zlib", "sparse_element", "xor_zlib"],
+        choices=WIRE_CODECS,
         default="overwrite_zlib",
     )
+    ap.add_argument("--profile-csv", help="Manager-side per-sync CSV path")
+    ap.add_argument("--count-changes", action="store_true", help="Extra CPU scan with --profile-csv")
     ap.add_argument("--bw-mbps", type=float, default=0.0)
     ap.add_argument("--steps", type=int, default=3)
     args = ap.parse_args()

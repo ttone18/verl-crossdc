@@ -20,6 +20,7 @@ FORWARD_MODE="${FORWARD_MODE:-tree}"
 ENABLE_DELTA="${ENABLE_DELTA:-False}"
 DELTA_CODEC="${DELTA_CODEC:-overwrite_zlib}"
 BW_MBPS="${BW_MBPS:-0.0}"
+CROSSDC_PROFILE="${CROSSDC_PROFILE:-False}"
 OUT_DIR="${OUT_DIR:-/root/work/exp/verl_sep_async_crossdc_$(date +%Y%m%d_%H%M%S)}"
 
 mkdir -p "${OUT_DIR}"
@@ -96,6 +97,9 @@ python3 -m verl.trainer.main_ppo \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.forward_mode="${FORWARD_MODE}" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.enable_delta="${ENABLE_DELTA}" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.delta_codec="${DELTA_CODEC}" \
+  +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile="${CROSSDC_PROFILE}" \
+  +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.count_changes="${CROSSDC_COUNT_CHANGES:-False}" \
+  +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile_csv="${OUT_DIR}/sync.csv" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.bandwidth_limit_mbps="${BW_MBPS}" \
   algorithm.adv_estimator=grpo \
   algorithm.use_kl_in_reward=False \

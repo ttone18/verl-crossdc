@@ -70,6 +70,9 @@ not the path this experiment measures).
 from __future__ import annotations
 
 import struct
+from time import perf_counter
+
+from .profile import add, finish
 
 try:
     import numpy as _np
@@ -102,8 +105,6 @@ def _leb128_encode_array(deltas) -> bytes:
         n_bytes_needed += (rem > 0).astype(_np.int64)
         rem >>= 7
     out = bytearray()
-    rem = deltas.copy()
-    remaining_bytes = n_bytes_needed.copy()
     # Column-wise emission: at each step, emit one byte per value that still has
     # bytes left, in original order -- requires per-value variable length output,
     # so build per-value byte lists (vectorized chunking, python-level join).
@@ -166,7 +167,7 @@ def _leb128_decode_array(data: bytes, n: int) -> tuple[list[int], int]:
     return values, pos
 
 
-def encode_tensor(old: bytes | None, new: bytes) -> bytes:
+def encode_tensor(old: bytes | None, new: bytes, *, stats=None) -> bytes:
     """Encode ``new`` as a sparse element-level delta against ``old``.
 
     ``old``/``new`` are raw bf16 tensor bytes (even length). Emits FULL when
@@ -177,10 +178,12 @@ def encode_tensor(old: bytes | None, new: bytes) -> bytes:
     if old is None or len(old) != len(new) or len(new) % 2 != 0:
         return MAGIC + bytes([ENC_FULL]) + new
 
+    start = perf_counter() if stats is not None else 0.0
     if _np is not None:
         a = _np.frombuffer(old, dtype=_np.uint16)
         b = _np.frombuffer(new, dtype=_np.uint16)
         changed = _np.nonzero(a != b)[0]
+        start = finish(stats, "diff_seconds", start)
         if changed.size == 0:
             n_elems = 0
             idx_bytes = b""
@@ -195,7 +198,8 @@ def encode_tensor(old: bytes | None, new: bytes) -> bytes:
     else:
         elems_old = [old[i : i + 2] for i in range(0, len(old), 2)]
         elems_new = [new[i : i + 2] for i in range(0, len(new), 2)]
-        changed = [i for i, (o, n) in enumerate(zip(elems_old, elems_new)) if o != n]
+        changed = [i for i, (o, n) in enumerate(zip(elems_old, elems_new, strict=True)) if o != n]
+        start = finish(stats, "diff_seconds", start)
         n_elems = len(changed)
         deltas = [changed[0]] if changed else []
         deltas += [changed[i] - changed[i - 1] for i in range(1, len(changed))]
@@ -203,16 +207,21 @@ def encode_tensor(old: bytes | None, new: bytes) -> bytes:
         val_bytes = b"".join(elems_new[i] for i in changed)
 
     body = struct.pack("<I", n_elems) + idx_bytes + val_bytes
-    return MAGIC + bytes([ENC_SPARSE]) + body
+    artifact = MAGIC + bytes([ENC_SPARSE]) + body
+    finish(stats, "encode_seconds", start)
+    add(stats, "metadata_bytes", 9 + len(idx_bytes))
+    add(stats, "value_bytes", len(val_bytes))
+    return artifact
 
 
-def decode_tensor(artifact: bytes, base: bytes | None) -> bytes:
+def decode_tensor(artifact: bytes, base: bytes | None, *, stats=None) -> bytes:
     """Reconstruct the new tensor bytes from ``artifact`` and ``base``.
 
     Mirrors :func:`delta_codec.decode_tensor`'s contract: returns the full
     tensor bytes, raises ValueError on malformed input or a SPARSE artifact
     with no base.
     """
+    start = perf_counter() if stats is not None else 0.0
     if len(artifact) < 5 or artifact[:4] != MAGIC:
         raise ValueError("not a sparse-element delta artifact (bad magic)")
     enc = artifact[4]
@@ -227,6 +236,7 @@ def decode_tensor(artifact: bytes, base: bytes | None) -> bytes:
     (n_elems,) = struct.unpack("<I", body[:4])
     pos = 4
     if n_elems == 0:
+        finish(stats, "decode_seconds", start)
         return base
 
     deltas, consumed = _leb128_decode_array(body[pos:], n_elems)
@@ -235,15 +245,21 @@ def decode_tensor(artifact: bytes, base: bytes | None) -> bytes:
 
     if _np is not None:
         idx = _np.cumsum(_np.asarray(deltas, dtype=_np.int64))
+        start = finish(stats, "decode_seconds", start)
         base_arr = _np.frombuffer(base, dtype=_np.uint16).copy()
         vals = _np.frombuffer(val_bytes, dtype=_np.uint16)
         base_arr[idx] = vals
-        return base_arr.tobytes()
+        result = base_arr.tobytes()
+        finish(stats, "apply_seconds", start)
+        return result
 
+    start = finish(stats, "decode_seconds", start)
     buf = bytearray(base)
     idx = 0
     acc = 0
     for i, d in enumerate(deltas):
         acc += d
         buf[acc * 2 : acc * 2 + 2] = val_bytes[i * 2 : i * 2 + 2]
-    return bytes(buf)
+    result = bytes(buf)
+    finish(stats, "apply_seconds", start)
+    return result

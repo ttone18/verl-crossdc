@@ -132,7 +132,7 @@ def _load_crossdc_engine_module():
         sys.modules[k] = v
 
     # Execute crossdc_delta submodules + __init__.py under the stubbed package name.
-    for sub in ("delta_codec", "sparse_element_delta", "__init__"):
+    for sub in ("profile", "delta_codec", "sparse_element_delta", "tile_uint16", "__init__"):
         fqn = (
             "verl.checkpoint_engine.crossdc_delta"
             if sub == "__init__"
@@ -229,7 +229,7 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
         mod, _ = _load_crossdc_engine_module()
         cls = mod.CrossDCHttpCheckpointEngine
 
-        for codec in ("overwrite_zlib", "sparse_element", "xor_zlib"):
+        for codec in ("overwrite_zlib", "sparse_element", "xor_zlib", "tile_uint16"):
             with self.subTest(delta_codec=codec):
                 actors, rollouts = self._wire_cluster(
                     cls,
@@ -264,7 +264,7 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
                     self.assertLess(
                         m2["crossdc_http/compression_ratio"],
                         0.05,
-                        f"[{codec}] expected >20x compression on sparse RL delta, got ratio={m2['crossdc_http/compression_ratio']}",
+                        f"[{codec}] expected >20x compression, ratio={m2['crossdc_http/compression_ratio']}",
                     )
                     for r in recvs2:
                         for k, ref in sd2.items():
@@ -275,6 +275,82 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
                 finally:
                     for e in actors + rollouts:
                         e.close()
+
+    def test_profile_seed_sparse_raw_and_next_base(self):
+        mod, _ = _load_crossdc_engine_module()
+        actors, receivers = self._wire_cluster(
+            mod.CrossDCHttpCheckpointEngine,
+            num_actor=2,
+            num_rollout=2,
+            bucket_size=1 << 20,
+            enable_delta=True,
+            delta_codec="tile_uint16",
+            profile=True,
+            count_changes=True,
+        )
+        try:
+            values = torch.zeros(65540, dtype=torch.int16)
+            sd = {
+                "w": values.view(torch.bfloat16),
+                "fp32": torch.ones(3),
+                "empty": torch.empty(0, dtype=torch.bfloat16),
+            }
+            seed, _ = self._run_sync_round(actors, receivers, sd, 0)
+            self.assertEqual(seed["crossdc_http/seed"], 1)
+            values[65535] = 0x7FC1
+            values[65536] = -32768
+            stats, results = self._run_sync_round(actors, receivers, sd, 1)
+            self.assertEqual(stats.keys(), seed.keys())
+            for result in results:
+                self.assertTrue(torch.equal(result["w"].view(torch.int16), values))
+                self.assertTrue(torch.equal(result["fp32"], sd["fp32"]))
+            self.assertEqual(stats["crossdc_http/changed_elements"], 2)
+            self.assertEqual(stats["crossdc_http/changed_bytes"], 3)
+            self.assertEqual(stats["crossdc_http/compared_elements"], values.numel())
+            self.assertEqual(stats["crossdc_http/unsupported_dtype_bytes"], 12)
+            self.assertEqual(stats["crossdc_http/wire_bytes"], 13 + 8 + 8 + 12)
+            self.assertGreater(stats["crossdc_http/http_post_seconds"], 0)
+            self.assertGreater(stats["crossdc_http/weight_export_seconds"], 0)
+            self.assertGreater(stats["crossdc_http/diff_seconds"], 0)
+            for receiver in receivers:
+                self.assertGreater(receiver.receive_stats["apply_seconds"], 0)
+                self.assertGreater(receiver.receive_stats["decode_seconds"], 0)
+            values.fill_(7)
+            full, _ = self._run_sync_round(actors, receivers, sd, 2)
+            self.assertEqual(full["crossdc_http/wire_bytes"], full["crossdc_http/raw_bytes"])
+            values[42] = 8
+            last, results = self._run_sync_round(actors, receivers, sd, 3)
+            self.assertEqual(last["crossdc_http/changed_elements"], 1)
+            for result in results:
+                self.assertTrue(torch.equal(result["w"].view(torch.int16), values))
+        finally:
+            for engine in actors + receivers:
+                engine.close()
+
+    def test_many_tiny_tensors_respect_http_header_limit(self):
+        mod, _ = _load_crossdc_engine_module()
+        state = {f"model.layer.{i}.proj.weight": torch.zeros(32, dtype=torch.bfloat16) for i in range(650)}
+        for delta in (True, False):
+            actors, rollouts = self._wire_cluster(
+                mod.CrossDCHttpCheckpointEngine,
+                1,
+                1,
+                bucket_size=1 << 20,
+                enable_delta=delta,
+                delta_codec="tile_uint16",
+                profile=True,
+            )
+            try:
+                for step in (0, 1):
+                    metrics, recvs = self._run_sync_round(actors, rollouts, state, step)
+                    self.assertGreater(metrics["crossdc_http/buckets"], 1)
+                    self.assertEqual(metrics["crossdc_http/compared_elements"], 0)
+                    self.assertEqual(recvs[0].keys(), state.keys())
+                    for name in state:
+                        self.assertTrue(torch.equal(recvs[0][name], state[name]))
+            finally:
+                for engine in actors + rollouts:
+                    engine.close()
 
     def test_receiver_stalled_consumer_does_not_false_ack_retries(self):
         import json
@@ -287,14 +363,13 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
             max_retries=1,
         )
         try:
+
             def _hdr(seq: int) -> str:
                 return json.dumps({"step": 1, "seq": seq, "is_last": False, "codec": "raw", "bucket_meta": []})
 
             # Fill the queue (maxsize=2) without draining.
             for seq in (0, 1):
-                mod._post_bucket_with_retry(
-                    recv.url, _hdr(seq), b"abc", timeout=2.0, max_retries=1, retry_backoff=0.05
-                )
+                mod._post_bucket_with_retry(recv.url, _hdr(seq), b"abc", timeout=2.0, max_retries=1, retry_backoff=0.05)
             self.assertEqual(recv.queue.qsize(), 2)
 
             # Next bucket must fail with HTTP 500 when consumer is stalled, AND a retry
@@ -309,15 +384,11 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
             # Once consumer drains a slot, retrying seq=2 succeeds and enqueues exactly once.
             first = recv.queue.get_nowait()
             self.assertEqual(first.seq, 0)
-            mod._post_bucket_with_retry(
-                recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05
-            )
+            mod._post_bucket_with_retry(recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05)
             self.assertEqual(recv.queue.qsize(), 2)
 
             # Post-commit duplicate returns 200 without duplicating the queue entry.
-            mod._post_bucket_with_retry(
-                recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05
-            )
+            mod._post_bucket_with_retry(recv.url, _hdr(2), b"def", timeout=2.0, max_retries=1, retry_backoff=0.05)
             self.assertEqual(recv.queue.qsize(), 2)
             seqs = [recv.queue.get_nowait().seq, recv.queue.get_nowait().seq]
             self.assertEqual(seqs, [1, 2])

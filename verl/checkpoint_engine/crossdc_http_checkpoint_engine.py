@@ -34,9 +34,9 @@ Design highlights:
          so cross-DC egress is still O(1) with lower latency than a deep chain.
   3. **In-memory lossless Delta compression** (``enable_delta=True``):
      Actor and rollout maintain per-parameter CPU snapshots. On steady steps
-     (``step > 1`` and matching shape/dtype), actor XORs current vs. snapshot,
-     compresses the sparse byte stream with zlib (or ships raw if uncompressible),
-     and rollout XOR-reconstructs bit-exact BF16/FP32 tensors in RAM.
+     (``step > 1`` and matching shape/dtype), actor encodes each tensor against the previous
+     snapshot and sends it raw if the delta is not smaller. Rollout rebuilds
+     the complete tensor in RAM before handing it to the existing adapter.
   4. **Link-rate pacing & retries**: Optional ``bandwidth_limit_mbps`` token-bucket
      throttler (for reproducible limited-bandwidth cross-DC experiments) and
      per-bucket HTTP retries so transient WAN drops do not fail a training step.
@@ -50,16 +50,15 @@ import json
 import logging
 import os
 import queue
-import socket
 import threading
 import time
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, AsyncGenerator, Generator
 from urllib.parse import urlparse
 
+import numpy as np
 import torch
 
 from verl.checkpoint_engine.base import (
@@ -69,11 +68,8 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
-from verl.checkpoint_engine.crossdc_delta import (
-    SUPPORTED_DELTA_CODECS,
-    decode_tensor as crossdc_decode_tensor,
-    encode_tensor as crossdc_encode_tensor,
-)
+from verl.checkpoint_engine.crossdc_delta import WIRE_CODECS, decode_wire, encode_wire
+from verl.checkpoint_engine.crossdc_delta.profile import add, finish
 from verl.workers.rollout.utils import ensure_async_iterator
 
 logger = logging.getLogger(__name__)
@@ -97,18 +93,31 @@ if hasattr(torch, "float8_e5m2"):
     _DTYPE_BY_NAME["torch.float8_e5m2"] = torch.float8_e5m2
 
 
+# http.client limits individual request header lines to 64 KiB. Leave room for the
+# bucket envelope, step and sequence. JSON escapes non-ASCII names by default.
+_META_LIMIT = 60 * 1024
+
+
+def _meta_entry(m: TensorMeta) -> dict[str, Any]:
+    return {
+        "name": m.name,
+        "shape": list(m.shape),
+        "dtype": str(m.dtype),
+        "chunk_offset": int(m.chunk_offset),
+        "chunk_size": int(m.chunk_size),
+        "offset": int(m.offset),
+    }
+
+
+def _entry_size(m: TensorMeta) -> int:
+    size = len(json.dumps(_meta_entry(m))) + 2  # JSON list separator
+    if size > _META_LIMIT:
+        raise ValueError("Tensor metadata exceeds the HTTP header limit")
+    return size
+
+
 def _serialize_meta(bucket_meta: dict[str, TensorMeta]) -> list[dict[str, Any]]:
-    return [
-        {
-            "name": m.name,
-            "shape": list(m.shape),
-            "dtype": str(m.dtype),
-            "chunk_offset": int(m.chunk_offset),
-            "chunk_size": int(m.chunk_size),
-            "offset": int(m.offset),
-        }
-        for m in bucket_meta.values()
-    ]
+    return [_meta_entry(m) for m in bucket_meta.values()]
 
 
 def _deserialize_meta(entries: list[dict[str, Any]]) -> dict[str, TensorMeta]:
@@ -419,6 +428,8 @@ def _tensor_to_bytes_cpu(t: torch.Tensor) -> bytes:
 
 def _bytes_to_uint8_tensor(raw: bytes) -> torch.Tensor:
     """Zero-copy writable CPU uint8 tensor from raw bytes."""
+    if not raw:
+        return torch.empty(0, dtype=torch.uint8)
     buf = bytearray(raw)
     return torch.frombuffer(buf, dtype=torch.uint8)
 
@@ -434,7 +445,11 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
       * ``delta_codec`` (str): Delta codec to use when ``enable_delta=True``:
         ``"overwrite_zlib"`` (course-2 byte-run OVERWRITE + zlib, magic ``NXD2``; default),
         ``"sparse_element"`` (course-2 BF16 element LEB128 varint delta, magic ``NXSE``),
+        ``"tile_uint16"`` (BF16 tile-local positions; full CPU reconstruction),
         or ``"xor_zlib"`` (byte-wise XOR + zlib).
+      * ``profile``: Collect per-stage timings.
+      * ``count_changes``: With profiling, collect changed bytes/elements (extra scan).
+      * ``profile_csv``: Optional manager-side CSV path when profiling.
       * ``delta_zlib_level`` (int): zlib level 1..9 for ``xor_zlib`` (default ``1``).
       * ``bandwidth_limit_mbps`` (float): Optional WAN egress rate cap in Mbps
         (``0`` = unlimited, default ``0.0``).
@@ -460,10 +475,13 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         retry_backoff: float = 0.5,
         max_queue_items: int = 8,
         target_device: str | None = None,
+        profile: bool = False,
+        profile_csv: str | None = None,
+        count_changes: bool = False,
     ) -> None:
         if forward_mode not in ("direct", "chain", "tree"):
             raise ValueError(f"forward_mode must be 'direct'|'chain'|'tree', got {forward_mode!r}")
-        valid_codecs = (*SUPPORTED_DELTA_CODECS, "xor_zlib")
+        valid_codecs = WIRE_CODECS
         if delta_codec not in valid_codecs:
             raise ValueError(f"delta_codec must be one of {valid_codecs}, got {delta_codec!r}")
         self.bucket_size = max(1 << 20, int(bucket_size))
@@ -478,6 +496,11 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self.retry_backoff = float(retry_backoff)
         self.max_queue_items = int(max_queue_items)
         self.target_device = target_device
+        self.profile = profile
+        self.count_changes = count_changes
+        # profile_csv is consumed by the manager; kwargs are shared with all workers.
+        self.receive_stats = None
+        self._send_stats = None
 
         self.rank: int = -1
         self.world_size: int = 0
@@ -486,7 +509,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self._send_pool: ThreadPoolExecutor | None = None
         self._step_counter: int = 0
 
-        # Per-parameter CPU byte snapshots for lossless XOR+zlib in-memory delta sync.
+        # Per-parameter CPU byte snapshots persist between synchronization steps.
         self._sender_snapshot: dict[str, tuple[tuple[int, ...], str, bytes]] = {}
         self._receiver_snapshot: dict[str, tuple[tuple[int, ...], str, bytes]] = {}
 
@@ -584,65 +607,59 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self._receiver_snapshot.clear()
 
     # ------------------------------------------------------------------ #
-    # Delta helpers (course-2 NXD2 / NXSE codecs + optional XOR+zlib)
+    # Per-tensor snapshots and wire codecs
     # ------------------------------------------------------------------ #
-    def _encode_chunk_for_wire(self, name: str, shape: torch.Size, dtype: torch.dtype, raw_bytes: bytes) -> tuple[str, bytes]:
+    def _encode_chunk_for_wire(
+        self, name: str, shape: torch.Size, dtype: torch.dtype, raw_bytes: bytes
+    ) -> tuple[str, bytes]:
         """Return (codec, wire_bytes) for one whole tensor when delta is enabled."""
         shape_t = tuple(int(d) for d in shape)
         dtype_s = str(dtype)
         prev = self._sender_snapshot.get(name)
         self._sender_snapshot[name] = (shape_t, dtype_s, raw_bytes)
-        if not self.enable_delta or prev is None or prev[0] != shape_t or prev[1] != dtype_s or len(prev[2]) != len(raw_bytes):
+        if (
+            not self.enable_delta
+            or prev is None
+            or prev[0] != shape_t
+            or prev[1] != dtype_s
+            or len(prev[2]) != len(raw_bytes)
+        ):
             return "raw", raw_bytes
 
-        if self.delta_codec in SUPPORTED_DELTA_CODECS:
-            artifact = crossdc_encode_tensor(prev[2], raw_bytes, codec=self.delta_codec)
-            if len(artifact) < len(raw_bytes):
-                return self.delta_codec, artifact
+        if self.delta_codec == "tile_uint16" and dtype != torch.bfloat16:
+            add(self._send_stats, "unsupported_dtype_bytes", len(raw_bytes))
             return "raw", raw_bytes
+        stats = self._send_stats
+        if stats is not None and self.count_changes:
+            # Measure the extra diagnostic scan separately. Count storage bits, not numeric deltas.
+            start = time.perf_counter()
+            width = dtype.itemsize
+            for pos in range(0, len(raw_bytes), 1 << 20):
+                n = min(1 << 20, len(raw_bytes) - pos)
+                a = np.frombuffer(prev[2], dtype=np.uint8, count=n, offset=pos)
+                b = np.frombuffer(raw_bytes, dtype=np.uint8, count=n, offset=pos)
+                mask = a != b
+                add(stats, "changed_bytes", int(np.count_nonzero(mask)))
+                add(stats, "changed_elements", int(np.count_nonzero(mask.reshape(-1, width).any(axis=1))))
+            add(stats, "compared_elements", len(raw_bytes) // width)
+            add(stats, "compared_bytes", len(raw_bytes))
+            finish(stats, "count_seconds", start)
+        return encode_wire(prev[2], raw_bytes, self.delta_codec, stats=stats, zlib_level=self.delta_zlib_level)
 
-        # Fast vectorized uint8 XOR via torch on CPU.
-        cur_u8 = _bytes_to_uint8_tensor(raw_bytes)
-        prev_u8 = _bytes_to_uint8_tensor(prev[2])
-        xor_bytes = torch.bitwise_xor(cur_u8, prev_u8).numpy().tobytes()
-        compressed = zlib.compress(xor_bytes, level=self.delta_zlib_level)
-        if len(compressed) < len(raw_bytes):
-            return "xor_zlib", compressed
-        return "raw", raw_bytes
-
-    def _decode_tensor_from_wire(self, name: str, shape: torch.Size, dtype: torch.dtype, codec: str, wire_bytes: bytes) -> torch.Tensor:
-        shape_t = tuple(int(d) for d in shape)
-        dtype_s = str(dtype)
-        if codec in SUPPORTED_DELTA_CODECS:
-            prev = self._receiver_snapshot.get(name)
-            if prev is None or prev[0] != shape_t or prev[1] != dtype_s:
-                raise RuntimeError(
-                    f"[crossdc_http] received {codec} delta for {name} without matching snapshot"
-                )
-            full_bytes = crossdc_decode_tensor(wire_bytes, prev[2])
-            if self.enable_delta:
-                self._receiver_snapshot[name] = (shape_t, dtype_s, full_bytes)
-            return _bytes_to_uint8_tensor(full_bytes).view(dtype).view(shape)
-
-        if codec == "xor_zlib":
-            prev = self._receiver_snapshot.get(name)
-            if prev is None or prev[0] != shape_t or prev[1] != dtype_s:
-                raise RuntimeError(
-                    f"[crossdc_http] received xor_zlib delta for {name} without matching snapshot"
-                )
-            xor_bytes = zlib.decompress(wire_bytes)
-            xor_u8 = _bytes_to_uint8_tensor(xor_bytes)
-            prev_u8 = _bytes_to_uint8_tensor(prev[2])
-            full_u8 = torch.bitwise_xor(prev_u8, xor_u8)
-            full_bytes = full_u8.numpy().tobytes()
-            if self.enable_delta:
-                self._receiver_snapshot[name] = (shape_t, dtype_s, full_bytes)
-            return full_u8.view(dtype).view(shape)
-
-        full_u8 = _bytes_to_uint8_tensor(wire_bytes)
+    def _decode_tensor_from_wire(
+        self, name: str, shape: torch.Size, dtype: torch.dtype, codec: str, wire_bytes: bytes
+    ) -> torch.Tensor:
+        shape_t, dtype_s = tuple(shape), str(dtype)
+        prev = self._receiver_snapshot.get(name)
+        if codec != "raw" and (prev is None or prev[:2] != (shape_t, dtype_s)):
+            raise RuntimeError(f"[crossdc_http] received {codec} delta for {name} without matching snapshot")
+        full_bytes = decode_wire(codec, wire_bytes, prev[2] if prev is not None else None, stats=self.receive_stats)
+        if len(full_bytes) != shape.numel() * dtype.itemsize:
+            raise ValueError(f"[crossdc_http] invalid reconstructed length for {name}")
+        tensor = _bytes_to_uint8_tensor(full_bytes).view(dtype).view(shape)
         if self.enable_delta:
-            self._receiver_snapshot[name] = (shape_t, dtype_s, wire_bytes)
-        return full_u8.view(dtype).view(shape)
+            self._receiver_snapshot[name] = (shape_t, dtype_s, full_bytes)
+        return tensor
 
     # ------------------------------------------------------------------ #
     # Streaming send_weights / receive_weights
@@ -658,6 +675,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         payload: bytes,
         limiter: _BandwidthLimiter | None,
     ) -> None:
+        start = time.perf_counter() if self.profile else 0.0
         hdr_json = json.dumps(
             {
                 "step": step_id,
@@ -667,6 +685,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 "bucket_meta": _serialize_meta(bucket_meta),
             }
         )
+        add(self._send_stats, "bucket_meta_bytes", len(hdr_json))
+        start = finish(self._send_stats, "pack_seconds", start)
         assert self._send_pool is not None
         futs = [
             self._send_pool.submit(
@@ -683,6 +703,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         ]
         for fut in futs:
             fut.result()
+        finish(self._send_stats, "http_post_seconds", start)
 
     @torch.no_grad()
     async def send_weights(
@@ -702,24 +723,69 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         step_id = int(global_steps) if global_steps is not None else self._step_counter
         limiter = _BandwidthLimiter(self.bandwidth_limit_mbps) if self.bandwidth_limit_mbps > 0 else None
 
+        stats = self._send_stats = (
+            dict.fromkeys(
+                (
+                    "diff_seconds",
+                    "encode_seconds",
+                    "compress_seconds",
+                    "pack_seconds",
+                    "http_post_seconds",
+                    "weight_export_seconds",
+                    "device_to_cpu_seconds",
+                    "count_seconds",
+                    "compared_bytes",
+                    "compared_elements",
+                    "changed_bytes",
+                    "changed_elements",
+                    "candidate_bytes",
+                    "metadata_bytes",
+                    "value_bytes",
+                    "tile_count",
+                    "dense_tiles",
+                    "raw_fallbacks",
+                    "unsupported_dtype_bytes",
+                ),
+                0,
+            )
+            if self.profile
+            else None
+        )
+
+        async def timed_export(source):
+            # Time only waiting for the next item, excluding downstream processing.
+            iterator = ensure_async_iterator(source).__aiter__()
+            while True:
+                start = time.perf_counter()
+                try:
+                    item = await anext(iterator)
+                except StopAsyncIteration:
+                    break
+                finish(stats, "weight_export_seconds", start)
+                yield item
+
+        if stats is not None:
+            weights = timed_export(weights)
         t0 = time.monotonic()
         raw_total = 0
         wire_total = 0
         num_tensors = 0
         num_delta_tensors = 0
         seq = 0
+        meta_bytes = 0
 
         if self.enable_delta:
-            # Per-tensor delta mode: pack encoded (raw or xor_zlib) payloads into buckets.
-            # Separate buckets by codec ("raw" vs "xor_zlib") so receiver decodes cleanly.
+            # A bucket carries a single codec, including raw fallbacks.
             pending_codec: str | None = None
             pending_meta: dict[str, TensorMeta] = {}
             pending_chunks: list[bytes] = []
             pending_bytes = 0
 
             async def _flush_pending(is_last: bool) -> None:
-                nonlocal seq, pending_codec, pending_meta, pending_chunks, pending_bytes, wire_total
+                nonlocal seq, pending_codec, pending_meta, pending_chunks, pending_bytes, wire_total, meta_bytes
+                start = time.perf_counter() if stats is not None else 0.0
                 payload = b"".join(pending_chunks)
+                finish(stats, "pack_seconds", start)
                 wire_total += len(payload)
                 await asyncio.to_thread(
                     self._push_bucket,
@@ -732,26 +798,24 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                     limiter=limiter,
                 )
                 seq += 1
+                meta_bytes = 0
                 pending_codec = None
                 pending_meta = {}
                 pending_chunks = []
                 pending_bytes = 0
 
             async for name, weight in ensure_async_iterator(weights):
+                start = time.perf_counter() if stats is not None else 0.0
                 raw_bytes = _tensor_to_bytes_cpu(weight)
+                finish(stats, "device_to_cpu_seconds", start)
                 raw_total += len(raw_bytes)
                 num_tensors += 1
                 codec, encoded = self._encode_chunk_for_wire(name, weight.shape, weight.dtype, raw_bytes)
                 if codec != "raw":
                     num_delta_tensors += 1
 
-                if pending_meta and (
-                    codec != pending_codec or pending_bytes + len(encoded) > self.bucket_size
-                ):
-                    await _flush_pending(is_last=False)
-
-                pending_codec = codec
-                pending_meta[name] = TensorMeta(
+                start = time.perf_counter() if stats is not None else 0.0
+                meta = TensorMeta(
                     name=name,
                     shape=weight.shape,
                     dtype=weight.dtype,
@@ -759,6 +823,19 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                     chunk_size=len(encoded),
                     offset=pending_bytes,
                 )
+                entry_bytes = _entry_size(meta)
+                finish(stats, "pack_seconds", start)
+                if pending_meta and (
+                    codec != pending_codec
+                    or pending_bytes + len(encoded) > self.bucket_size
+                    or meta_bytes + entry_bytes > _META_LIMIT
+                    or name in pending_meta
+                ):
+                    await _flush_pending(is_last=False)
+                    meta.offset = 0
+                meta_bytes += entry_bytes
+                pending_codec = codec
+                pending_meta[name] = meta
                 pending_chunks.append(encoded)
                 pending_bytes += len(encoded)
 
@@ -770,8 +847,10 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             offset = 0
 
             async def _flush_dense(is_last: bool) -> None:
-                nonlocal seq, bucket_meta, chunks_buf, offset, wire_total
+                nonlocal seq, bucket_meta, chunks_buf, offset, wire_total, meta_bytes
+                start = time.perf_counter() if stats is not None else 0.0
                 payload = b"".join(chunks_buf)
+                finish(stats, "pack_seconds", start)
                 wire_total += len(payload)
                 await asyncio.to_thread(
                     self._push_bucket,
@@ -784,21 +863,33 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                     limiter=limiter,
                 )
                 seq += 1
+                meta_bytes = 0
                 bucket_meta = {}
                 chunks_buf = []
                 offset = 0
 
             async for tensor_meta, chunk in split_weight_chunks(weights, self.bucket_size):
                 assert chunk is not None
+                start = time.perf_counter() if stats is not None else 0.0
                 chunk_bytes = chunk.detach().contiguous().to("cpu", non_blocking=False).numpy().tobytes()
+                finish(stats, "device_to_cpu_seconds", start)
                 raw_total += len(chunk_bytes)
                 if tensor_meta.chunk_offset == 0:
                     num_tensors += 1
 
-                if bucket_meta and (offset + len(chunk_bytes) > self.bucket_size or tensor_meta.name in bucket_meta):
+                start = time.perf_counter() if stats is not None else 0.0
+                tensor_meta.offset = offset
+                entry_bytes = _entry_size(tensor_meta)
+                finish(stats, "pack_seconds", start)
+                if bucket_meta and (
+                    offset + len(chunk_bytes) > self.bucket_size
+                    or tensor_meta.name in bucket_meta
+                    or meta_bytes + entry_bytes > _META_LIMIT
+                ):
                     await _flush_dense(is_last=False)
 
                 tensor_meta.offset = offset
+                meta_bytes += entry_bytes
                 bucket_meta[tensor_meta.name] = tensor_meta
                 chunks_buf.append(chunk_bytes)
                 offset += len(chunk_bytes)
@@ -806,6 +897,14 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             await _flush_dense(is_last=True)
 
         elapsed = max(1e-6, time.monotonic() - t0)
+        if stats is not None:
+            stats.update(
+                raw_bytes=raw_total,
+                wire_bytes=wire_total,
+                tensors=num_tensors,
+                count_changes=int(self.count_changes),
+                seed=int(self.enable_delta and self._step_counter == 1),
+            )
         ratio = (wire_total / raw_total) if raw_total > 0 else 1.0
         eff_mbps = (wire_total * 8.0) / elapsed / 1_000_000.0
         logger.info(
@@ -831,6 +930,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             "crossdc_http/effective_mbps": eff_mbps,
             "crossdc_http/buckets": float(seq),
             "crossdc_http/delta_tensors": float(num_delta_tensors),
+            **({f"crossdc_http/{key}": value for key, value in stats.items()} if stats is not None else {}),
         }
 
     def _resolve_target_device(self) -> str:
@@ -852,7 +952,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 return self._receiver.queue.get(timeout=0.2)
             except queue.Empty:
                 if self._receiver is None or getattr(self._receiver, "_closed", False):
-                    raise RuntimeError("[crossdc_http] receiver closed while waiting for bucket")
+                    raise RuntimeError("[crossdc_http] receiver closed while waiting for bucket") from None
 
     @torch.no_grad()
     async def receive_weights(
@@ -862,22 +962,52 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         assert self.rank > 0 and self._receiver is not None, "Only rollout workers may call receive_weights()"
         dev = self._resolve_target_device()
 
+        stats = self.receive_stats = (
+            dict.fromkeys(
+                (
+                    "decode_seconds",
+                    "decompress_seconds",
+                    "apply_seconds",
+                    "cpu_to_device_seconds",
+                    "queue_wait_seconds",
+                    "reconstruct_seconds",
+                ),
+                0,
+            )
+            if self.profile
+            else None
+        )
+
+        async def next_bucket():
+            start = time.perf_counter() if stats is not None else 0.0
+            item = await asyncio.to_thread(self._queue_get_cancelable)
+            finish(stats, "queue_wait_seconds", start)
+            return item
+
+        def to_device(tensor):
+            if dev == "cpu":
+                return tensor
+            start = time.perf_counter() if stats is not None else 0.0
+            tensor = tensor.to(dev, non_blocking=False)
+            finish(stats, "cpu_to_device_seconds", start)
+            return tensor
+
         if self.enable_delta:
             while True:
-                item = await asyncio.to_thread(self._queue_get_cancelable)
+                item = await next_bucket()
                 for name, tm in item.bucket_meta.items():
+                    start = time.perf_counter() if stats is not None else 0.0
                     wire_slice = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
                     tensor = self._decode_tensor_from_wire(name, tm.shape, tm.dtype, item.codec, wire_slice)
-                    if dev != "cpu":
-                        tensor = tensor.to(dev, non_blocking=False)
-                    yield name, tensor
+                    finish(stats, "reconstruct_seconds", start)
+                    yield name, to_device(tensor)
                 if item.is_last:
                     break
             return
 
         async def _chunk_gen() -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
             while True:
-                item = await asyncio.to_thread(self._queue_get_cancelable)
+                item = await next_bucket()
                 for _, tm in item.bucket_meta.items():
                     raw_slice = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
                     u8 = _bytes_to_uint8_tensor(raw_slice)
@@ -886,6 +1016,4 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                     break
 
         async for name, weight in merge_weight_chunks(_chunk_gen(), self.bucket_size):
-            if dev != "cpu":
-                weight = weight.to(dev, non_blocking=False)
-            yield name, weight
+            yield name, to_device(weight)

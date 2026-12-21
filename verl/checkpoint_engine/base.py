@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
@@ -352,12 +353,17 @@ class CheckpointEngineWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
+        started = time.perf_counter()
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
         await self.server_adapter.update_weights(
             weights,
             global_steps=global_steps,
             wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
         )
+        stats = getattr(self.checkpoint_engine, "receive_stats", None)
+        if stats is not None:
+            # This window includes input waits, decoding and the adapter's actual engine update.
+            return {**stats, "engine_update_seconds": time.perf_counter() - started}
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
@@ -519,6 +525,7 @@ class CheckpointEngineManager:
             ray.get(self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
             return {}
 
+        started = time.perf_counter()
         # 1. abort and save all unfinished requests for partial rollout
         await self.abort_replicas()
 
@@ -559,6 +566,16 @@ class CheckpointEngineManager:
         # 8. resume all unfinished requests for partial rollout
         await self.resume_generation_replicas()
 
+        if self.backend == "crossdc_http":
+            config = self.config.engine_kwargs.get(self.backend, {})
+            if config.get("profile", False):
+                elapsed = time.perf_counter() - started
+                from verl.checkpoint_engine.crossdc_delta.profile import append_profile, summarize_receivers
+
+                sync_metrics["crossdc_http/e2e_sync_seconds"] = elapsed
+                sync_metrics.update(summarize_receivers(results[actor_wg.world_size :]))
+                if config.get("profile_csv"):
+                    append_profile(config["profile_csv"], global_steps, config, sync_metrics)
         return sync_metrics
 
 
