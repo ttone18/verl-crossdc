@@ -64,3 +64,62 @@ def test_bad_fraction(tmp_path, rate):
     dest = tmp_path / "bad.csv"
     assert subprocess.run([sys.executable, str(SCRIPT), "--output", str(dest), "--rates", rate]).returncode != 0
     assert not dest.exists()
+
+
+COUNT_SCRIPT = SCRIPT.with_name("benchmark_crossdc_tensor_count.py")
+
+
+def test_tensor_count_sweep(tmp_path):
+    dest = tmp_path / "split.csv"
+    command = [
+        sys.executable,
+        str(COUNT_SCRIPT),
+        "--total-mib",
+        "1",
+        "--counts",
+        "1",
+        "4",
+        "8",
+        "16",
+        "--rates",
+        "0",
+        "0.01",
+        "1",
+        "--warmup",
+        "1",
+        "--repeats",
+        "2",
+        "--output",
+        str(dest),
+    ]
+    subprocess.run(command, check=True, cwd=tmp_path)
+    with dest.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 5 * 4 * 2  # Zero is shared by both patterns.
+    for row in rows:
+        count = int(row["tensor_count"])
+        assert int(row["tensor_bytes"]) * count == 1 << 20
+        tiles = max(8, count)
+        assert int(row["logical_tiles"]) == tiles
+        k = round(524288 * float(row["target_rate"]))
+        assert int(row["changed_elements"]) == k
+        assert row["verified_bitwise"] == "1"
+        assert float(row["codec_wall_seconds"]) == pytest.approx(
+            float(row["encode_wall_seconds"]) + float(row["decode_wall_seconds"])
+        )
+        if k == 524288:
+            assert int(row["raw_tensors"]) == count
+            assert int(row["wire_bytes"]) == 1 << 20
+        else:
+            assert int(row["raw_tensors"]) == 0
+            assert int(row["wire_bytes"]) == 13 * count + 4 * tiles + 4 * k
+    original = dest.read_bytes()
+    assert subprocess.run(command, cwd=tmp_path).returncode != 0
+    assert original == dest.read_bytes()
+
+
+def test_partition_requires_whole_elements(tmp_path):
+    dest = tmp_path / "invalid.csv"
+    command = [sys.executable, str(COUNT_SCRIPT), "--total-mib", "1", "--counts", "3", "--output", str(dest)]
+    assert subprocess.run(command, cwd=tmp_path).returncode != 0
+    assert not dest.exists()

@@ -63,6 +63,25 @@ values, temporary indices, and decoded output all consume host RAM.
   `13 + 4 * num_tiles + sum(min(4 * changed, 2 * elements))` bytes per tensor.
   First export, incompatible snapshots, and non-BF16 tensors go raw over HTTP.
 
+**Fixed total bytes, varying tensor count** (Tile16 CPU only):
+
+```bash
+python3 scripts/benchmark_crossdc_tensor_count.py --total-mib 512 \
+    --counts 1 4 16 128 512 1024 2048 4096 8192 --rates 0 0.01 \
+    --seed 2026 --warmup 1 --repeats 5 --output tensor_counts.csv
+```
+
+The tool uses one synthetic version pair per rate and pattern, then partitions
+both versions identically. Each repeat shuffles count order. Zero changes are
+measured once, so this command writes 135 rows. Use a new output path each run.
+The 512 MiB case requires several GiB of free host RAM. Only compare within the
+same host and software stack. Take the median of `codec_wall_seconds` for each
+case: this times one serial encode pass then one decode pass (no inner stage
+profiling). Splitting and bitwise verification are untimed. Temporary allocations,
+cache effects and the number of tile and tensor headers can all vary with splitting;
+do not automatically interpret the time difference as a constant per-tensor cost.
+`wire_bytes` is the sum of selected payload lengths, not HTTP bytes.
+
 **Optional training runs** require an isolated Ascend allocation, the existing
 NexScheduler setup and the model/data paths in
 `examples/ascend_extras/run_separate_async_crossdc_e2e.sh`. This existing launcher
