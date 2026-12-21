@@ -327,6 +327,41 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
             for engine in actors + receivers:
                 engine.close()
 
+    def test_tile16_loader_cannot_mutate_base_and_bad_frame_keeps_last_snapshot(self):
+        mod, _ = _load_crossdc_engine_module()
+        for buffered in (False, True):
+            engine = mod.CrossDCHttpCheckpointEngine(
+                bucket_size=1 << 20, enable_delta=True, delta_codec="tile_uint16", tile_buffered_decode=buffered
+            )
+            engine.receive_stats = {}
+            shape = torch.Size([128])
+
+            def decode(codec, body, engine=engine, shape=shape):
+                return engine._decode_tensor_from_wire("w", shape, torch.bfloat16, codec, body).view(torch.int16)
+
+            initial = bytes(256)
+            changed = b"\x01\x00" + initial[2:]
+            seed = decode("raw", initial)
+            seed.fill_(7)
+            codec, payload = mod.encode_wire(initial, changed, "tile_uint16")
+            previous = decode(codec, payload)
+            self.assertEqual(previous.tolist(), [1] + [0] * 127)
+            previous.fill_(5)
+            snapshot = engine._receiver_snapshot["w"][2]
+            with self.assertRaises(ValueError):
+                decode(codec, payload + b"x")
+            self.assertIs(engine._receiver_snapshot["w"][2], snapshot)
+            result = decode(*mod.encode_wire(changed, changed, "tile_uint16"))
+            self.assertEqual(result.tolist(), [1] + [0] * 127)
+            self.assertEqual(engine.receive_stats.get("tile_reused_snapshots", 0), int(buffered))
+            self.assertEqual("tile_serialize_seconds" in engine.receive_stats, not buffered)
+            self.assertIn("output_copy_seconds", engine.receive_stats)
+            result[1] = 9
+            final = decode(*mod.encode_wire(changed, initial, "xor_zlib"))
+            self.assertFalse(final.any())
+            self.assertTrue((previous == 5).all())
+            engine.close()
+
     def test_many_tiny_tensors_respect_http_header_limit(self):
         mod, _ = _load_crossdc_engine_module()
         state = {f"model.layer.{i}.proj.weight": torch.zeros(32, dtype=torch.bfloat16) for i in range(650)}

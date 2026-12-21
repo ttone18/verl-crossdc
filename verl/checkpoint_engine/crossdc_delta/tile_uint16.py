@@ -74,6 +74,20 @@ def encode_tensor(old: bytes | None, new: bytes, *, stats=None) -> bytes:
 
 
 def decode_tensor(artifact: bytes, base: bytes | None, *, stats=None) -> bytes:
+    """Decode to immutable bytes (the original public API and benchmark reference)."""
+    return _decode(artifact, base, snapshot=False, stats=stats)
+
+
+def decode_snapshot(artifact: bytes, base: bytes | memoryview | None, *, stats=None) -> bytes | memoryview:
+    """Return a private snapshot without serializing the patched array.
+
+    The receiver owns the base and never mutates or exposes it to the loader.
+    Unchanged frames may therefore reuse a prior snapshot by identity.
+    """
+    return _decode(artifact, base, snapshot=True, stats=stats)
+
+
+def _decode(artifact, base, *, snapshot, stats):
     start = perf_counter() if stats is not None else 0.0
     if len(artifact) < HEADER.size:
         raise ValueError("truncated Tile16 header")
@@ -93,9 +107,19 @@ def decode_tensor(artifact: bytes, base: bytes | None, *, stats=None) -> bytes:
     if pos > len(artifact):
         raise ValueError("truncated Tile16 counts")
     counts = np.frombuffer(artifact, dtype="<u4", count=tiles, offset=HEADER.size)
+    if snapshot and not counts.any():
+        if pos != len(artifact):
+            raise ValueError("unexpected trailing Tile16 data")
+        finish(stats, "decode_seconds", start)
+        add(stats, "tile_reused_snapshots", 1)
+        return base
+
+    # Never scatter into the old base: even a late malformed tile must leave it intact.
     start = finish(stats, "decode_seconds", start)
     output = np.frombuffer(base, dtype="<u2").copy()
-    start = finish(stats, "apply_seconds", start)
+    end_copy = finish(stats, "apply_seconds", start)
+    add(stats, "tile_base_copy_seconds", end_copy - start)
+    start = end_copy
     for tile, count in enumerate(counts):
         count = int(count)
         dest = output[tile * TILE_SIZE : (tile + 1) * TILE_SIZE]
@@ -118,10 +142,16 @@ def decode_tensor(artifact: bytes, base: bytes | None, *, stats=None) -> bytes:
         pos = end
         start = finish(stats, "decode_seconds", start)
         dest[indices] = values
-        start = finish(stats, "apply_seconds", start)
+        end_scatter = finish(stats, "apply_seconds", start)
+        add(stats, "tile_scatter_seconds", end_scatter - start)
+        start = end_scatter
     if pos != len(artifact):
         raise ValueError("unexpected trailing Tile16 data")
     start = finish(stats, "decode_seconds", start)
+    if snapshot:
+        # The view keeps the ndarray alive after the HTTP bucket is released.
+        return memoryview(output).cast("B").toreadonly()
     result = output.tobytes()
-    finish(stats, "apply_seconds", start)
+    end_export = finish(stats, "apply_seconds", start)
+    add(stats, "tile_serialize_seconds", end_export - start)
     return result

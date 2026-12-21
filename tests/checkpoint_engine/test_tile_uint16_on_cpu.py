@@ -203,12 +203,15 @@ def test_randomized_roundtrip():
                 mask = rng.random(numel) < density
                 candidate[mask] = rng.integers(0, 65536, size=int(mask.sum()), dtype=np.uint16)
                 old_b, new_b = old_arr.tobytes(), candidate.tobytes()
-                assert _decode(_encode(old_b, new_b), old_b) == new_b
+                artifact = _encode(old_b, new_b)
+                assert _decode(artifact, old_b) == new_b
+                assert tile_uint16.decode_snapshot(artifact, old_b) == new_b
         else:
             assert _decode(_encode(b"", b""), b"") == b""
 
 
-def test_decode_rejects_malformed_artifacts():
+@pytest.mark.parametrize("_decode", [crossdc_delta.decode_tensor, tile_uint16.decode_snapshot])
+def test_decode_rejects_malformed_artifacts(_decode):
     base = np.zeros(8, dtype="<u2").tobytes()
     valid_sparse = _encode(base, np.array([0, 7, 0, 0, 0, 9, 0, 0], dtype="<u2").tobytes())
 
@@ -258,3 +261,29 @@ def test_decode_rejects_malformed_artifacts():
     unordered = _build_tile_artifact(len(base), [2], struct.pack("<HHHH", 5, 2, 1, 2))
     with pytest.raises(ValueError):
         _decode(unordered, base)
+
+
+def test_buffered_chain_reuses_only_unchanged_snapshots():
+    base = bytes(2 * TILE_LEN + 8)
+    first = b"\x80\x7f" + base[2:]
+    second = first[:-2] + b"\x00\x80"
+    stats = {}
+    artifact = _encode(base, first)
+    snapshot = tile_uint16.decode_snapshot(artifact, base, stats=stats)
+    assert isinstance(snapshot, memoryview) and snapshot.readonly and snapshot == first
+    assert stats["tile_base_copy_seconds"] >= 0 and stats["tile_scatter_seconds"] >= 0
+    assert "tile_serialize_seconds" not in stats
+    with pytest.raises(TypeError):
+        snapshot[0] = 0
+    unchanged = _encode(first, first)
+    stats = {}
+    assert tile_uint16.decode_snapshot(unchanged, snapshot, stats=stats) is snapshot
+    assert stats["tile_reused_snapshots"] == 1 and "tile_base_copy_seconds" not in stats
+    with pytest.raises(ValueError, match="trailing"):
+        tile_uint16.decode_snapshot(unchanged + b"x", snapshot)
+    with pytest.raises(ValueError):
+        tile_uint16.decode_snapshot(_encode(first, base[:-2] + b"\x01\x00")[:-1], snapshot)
+    assert snapshot == first
+    assert tile_uint16.decode_snapshot(_encode(first, second), snapshot) == second
+    assert snapshot == first
+    assert isinstance(_decode(artifact, base), bytes)

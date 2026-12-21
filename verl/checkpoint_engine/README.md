@@ -104,6 +104,42 @@ Divide by tensor count for amortized cost, not individual request latency.
 Encoding and decoding run consecutively, not as a pipeline. This tests achievable
 CPU concurrency only; a thread is not a rank and speedup is not assumed linear.
 
+**Tile16 decoder A/B** (same wire bytes and input for both paths):
+
+```bash
+python3 scripts/benchmark_crossdc_tensor_count.py \
+    --total-mib 336 --counts 16 --workers 1 2 4 \
+    --decoders legacy buffered --copy-output \
+    --rates 0 0.005 0.01 0.02 0.05 --patterns uniform clustered \
+    --seed 2026 --warmup 2 --repeats 5 --output tile16_decode_ab.csv
+```
+
+The 270 rows include one zero-change case shared by both patterns. The benchmark
+keeps `legacy` as its default for historical comparisons; HTTP Tile16 defaults
+to `buffered` (set `engine_kwargs.crossdc_http.tile_buffered_decode=False` on
+receivers for legacy). The other codecs and the immutable `decode_tensor` API
+are unchanged. Use a fresh profile CSV path: the receiver schema has new fields.
+
+* `legacy` patches a copy of the base and converts the result to bytes.
+  `buffered` retains the private array as a read-only byte view and skips that
+  serialization. An unchanged valid frame reuses the base. This is **not** an
+  in-place write to the live model. Both paths keep the writable loader tensor
+  separate from the baseline. The wire format, dense fallback and encoded size
+  are the same. A bad frame does not replace that tensor's prior snapshot; this
+  does not provide atomic rollback of an entire multi-tensor sync.
+* `decode_wall_seconds` ends at the snapshot. With `--copy-output`, a separate
+  pass copies each snapshot to a writable bytearray, like the CPU adapter input.
+  `receiver_wall_seconds` includes this copy; `codec_wall_seconds` excludes it.
+  Timings are batch wall times; neither includes HTTP, device transfer or vLLM.
+  Compare legacy vs buffered medians at fixed workers, size, rate and pattern.
+  The printed `x` values compare worker counts **within** one decoder only.
+* Use `--decode-profile` in a separate run to attribute work. `worker_sum_*`
+  columns sum per-tensor elapsed times and may overlap across threads. HTTP
+  profiling also reports `max_tile_base_copy_seconds`, `max_tile_scatter_seconds`,
+  `max_tile_serialize_seconds`, `max_tile_reused_snapshots` and `max_output_copy_seconds`.
+  The first three are subparts of `max_apply_seconds`, not additional latency.
+  For an unmodified tensor, the adapter copy still occurs even on a snapshot hit.
+
 **Optional training runs** require an isolated Ascend allocation, the existing
 NexScheduler setup and the model/data paths in
 `examples/ascend_extras/run_separate_async_crossdc_e2e.sh`. This existing launcher

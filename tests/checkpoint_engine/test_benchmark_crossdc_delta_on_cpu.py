@@ -175,3 +175,50 @@ def test_partition_requires_whole_elements(tmp_path):
     command = [sys.executable, str(COUNT_SCRIPT), "--total-mib", "1", "--counts", "3", "--output", str(dest)]
     assert subprocess.run(command, cwd=tmp_path).returncode != 0
     assert not dest.exists()
+
+
+def test_decoder_comparison_with_output_copy(tmp_path):
+    dest = tmp_path / "decoder.csv"
+    command = [
+        sys.executable,
+        str(COUNT_SCRIPT),
+        "--total-mib",
+        "1",
+        "--counts",
+        "4",
+        "--rates",
+        "0",
+        "0.01",
+        "1",
+        "--patterns",
+        "uniform",
+        "--workers",
+        "1",
+        "2",
+        "--decoders",
+        "legacy",
+        "buffered",
+        "--warmup",
+        "0",
+        "--repeats",
+        "1",
+        "--copy-output",
+        "--decode-profile",
+        "--output",
+        str(dest),
+    ]
+    subprocess.run(command, cwd=tmp_path, check=True)
+    with dest.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 12
+    for row in rows:
+        assert row["verified_bitwise"] == "1"
+        assert float(row["receiver_wall_seconds"]) == pytest.approx(
+            float(row["decode_wall_seconds"]) + float(row["output_copy_wall_seconds"])
+        )
+        if row["decoder"] == "buffered":
+            assert float(row["worker_sum_tile_serialize_seconds"]) == 0
+            if float(row["target_rate"]) == 0:
+                assert float(row["worker_sum_tile_base_copy_seconds"]) == 0
+    for rate in (0, 0.01, 1):
+        assert len({r["wire_bytes"] for r in rows if float(r["target_rate"]) == rate}) == 1

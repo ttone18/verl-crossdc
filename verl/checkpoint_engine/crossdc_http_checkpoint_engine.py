@@ -68,7 +68,7 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
-from verl.checkpoint_engine.crossdc_delta import WIRE_CODECS, decode_wire, encode_wire
+from verl.checkpoint_engine.crossdc_delta import WIRE_CODECS, decode_wire, encode_wire, tile_uint16
 from verl.checkpoint_engine.crossdc_delta.profile import add, finish
 from verl.workers.rollout.utils import ensure_async_iterator
 
@@ -426,8 +426,8 @@ def _tensor_to_bytes_cpu(t: torch.Tensor) -> bytes:
     return cpu_u8.numpy().tobytes()
 
 
-def _bytes_to_uint8_tensor(raw: bytes) -> torch.Tensor:
-    """Zero-copy writable CPU uint8 tensor from raw bytes."""
+def _bytes_to_uint8_tensor(raw: bytes | memoryview) -> torch.Tensor:
+    """Create a writable tensor isolated from the private receiver snapshot."""
     if not raw:
         return torch.empty(0, dtype=torch.uint8)
     buf = bytearray(raw)
@@ -447,6 +447,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         ``"sparse_element"`` (course-2 BF16 element LEB128 varint delta, magic ``NXSE``),
         ``"tile_uint16"`` (BF16 tile-local positions; full CPU reconstruction),
         or ``"xor_zlib"`` (byte-wise XOR + zlib).
+      * ``tile_buffered_decode``: Keep private Tile16 snapshots without converting back to bytes.
       * ``profile``: Collect per-stage timings.
       * ``count_changes``: With profiling, collect changed bytes/elements (extra scan).
       * ``profile_csv``: Optional manager-side CSV path when profiling.
@@ -478,6 +479,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         profile: bool = False,
         profile_csv: str | None = None,
         count_changes: bool = False,
+        tile_buffered_decode: bool = True,
     ) -> None:
         if forward_mode not in ("direct", "chain", "tree"):
             raise ValueError(f"forward_mode must be 'direct'|'chain'|'tree', got {forward_mode!r}")
@@ -498,6 +500,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self.target_device = target_device
         self.profile = profile
         self.count_changes = count_changes
+        self.tile_buffered_decode = tile_buffered_decode
         # profile_csv is consumed by the manager; kwargs are shared with all workers.
         self.receive_stats = None
         self._send_stats = None
@@ -511,7 +514,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
 
         # Per-parameter CPU byte snapshots persist between synchronization steps.
         self._sender_snapshot: dict[str, tuple[tuple[int, ...], str, bytes]] = {}
-        self._receiver_snapshot: dict[str, tuple[tuple[int, ...], str, bytes]] = {}
+        self._receiver_snapshot: dict[str, tuple[tuple[int, ...], str, bytes | memoryview]] = {}
 
     # ------------------------------------------------------------------ #
     # Lifecycle: prepare -> build_topology -> init_process_group -> finalize
@@ -653,10 +656,19 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         prev = self._receiver_snapshot.get(name)
         if codec != "raw" and (prev is None or prev[:2] != (shape_t, dtype_s)):
             raise RuntimeError(f"[crossdc_http] received {codec} delta for {name} without matching snapshot")
-        full_bytes = decode_wire(codec, wire_bytes, prev[2] if prev is not None else None, stats=self.receive_stats)
+        base = prev[2] if prev is not None else None
+        if codec == "tile_uint16" and self.tile_buffered_decode:
+            full_bytes = tile_uint16.decode_snapshot(wire_bytes, base, stats=self.receive_stats)
+        else:
+            # Other codecs retain their bytes API, including across a codec switch.
+            if isinstance(base, memoryview) and codec != "raw":
+                base = base.tobytes()
+            full_bytes = decode_wire(codec, wire_bytes, base, stats=self.receive_stats)
         if len(full_bytes) != shape.numel() * dtype.itemsize:
             raise ValueError(f"[crossdc_http] invalid reconstructed length for {name}")
+        start = time.perf_counter() if self.receive_stats is not None else 0.0
         tensor = _bytes_to_uint8_tensor(full_bytes).view(dtype).view(shape)
+        finish(self.receive_stats, "output_copy_seconds", start)
         if self.enable_delta:
             self._receiver_snapshot[name] = (shape_t, dtype_s, full_bytes)
         return tensor
@@ -971,6 +983,11 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                     "cpu_to_device_seconds",
                     "queue_wait_seconds",
                     "reconstruct_seconds",
+                    "output_copy_seconds",
+                    "tile_base_copy_seconds",
+                    "tile_scatter_seconds",
+                    "tile_serialize_seconds",
+                    "tile_reused_snapshots",
                 ),
                 0,
             )
