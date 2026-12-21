@@ -52,7 +52,9 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, AsyncGenerator, Generator
@@ -234,7 +236,7 @@ def _post_bucket_with_retry(
 class _BucketItem:
     seq: int
     is_last: bool
-    codec: str  # "raw" | "xor_zlib"
+    codec: str  # "raw" or a registered wire codec
     bucket_meta: dict[str, TensorMeta]
     raw_bytes: bytes
 
@@ -248,6 +250,7 @@ class _BucketHTTPReceiver:
         *,
         max_queue_items: int = 8,
         forward_peers: list[str] | None = None,
+        listen_ip: str | None = None,
         http_timeout: float = 120.0,
         max_retries: int = 4,
         retry_backoff: float = 0.5,
@@ -379,7 +382,7 @@ class _BucketHTTPReceiver:
             allow_reuse_address = True
             daemon_threads = True
 
-        self._server = _ReusableHTTPServer(("0.0.0.0", 0), Handler)
+        self._server = _ReusableHTTPServer((listen_ip or "0.0.0.0", 0), Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -448,6 +451,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         ``"tile_uint16"`` (BF16 tile-local positions; full CPU reconstruction),
         or ``"xor_zlib"`` (byte-wise XOR + zlib).
       * ``tile_buffered_decode``: Keep private Tile16 snapshots without converting back to bytes.
+      * ``encode_workers``, ``decode_workers``: Bounded CPU tensor parallelism for Tile16 (default 1).
       * ``profile``: Collect per-stage timings.
       * ``count_changes``: With profiling, collect changed bytes/elements (extra scan).
       * ``profile_csv``: Optional manager-side CSV path when profiling.
@@ -458,6 +462,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
       * ``max_retries`` (int): Per-bucket HTTP retry attempts (default ``4``).
       * ``retry_backoff`` (float): Initial retry backoff seconds (default ``0.5``).
       * ``max_queue_items`` (int): Receiver in-memory ring depth (default ``8``).
+      * ``receiver_ip``: Override the advertised address for non-Ray benchmark processes.
       * ``target_device`` (str | None): Device for yielded tensors on rollout side
         (``None`` = keep on CPU for shm/copy; or ``"auto"`` / ``"npu"`` / ``"cuda"`` / ``"cpu"``).
     """
@@ -480,6 +485,9 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         profile_csv: str | None = None,
         count_changes: bool = False,
         tile_buffered_decode: bool = True,
+        encode_workers: int = 1,
+        decode_workers: int = 1,
+        receiver_ip: str | None = None,
     ) -> None:
         if forward_mode not in ("direct", "chain", "tree"):
             raise ValueError(f"forward_mode must be 'direct'|'chain'|'tree', got {forward_mode!r}")
@@ -501,6 +509,14 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self.profile = profile
         self.count_changes = count_changes
         self.tile_buffered_decode = tile_buffered_decode
+        for value in (encode_workers, decode_workers):
+            if type(value) is not int or value < 1:
+                raise ValueError("encode_workers and decode_workers must be positive integers")
+        if (encode_workers > 1 or decode_workers > 1) and not (enable_delta and delta_codec == "tile_uint16"):
+            raise ValueError("CPU worker pools require enable_delta=True and delta_codec=tile_uint16")
+        self.encode_workers = encode_workers
+        self.decode_workers = decode_workers
+        self.receiver_ip = receiver_ip
         # profile_csv is consumed by the manager; kwargs are shared with all workers.
         self.receive_stats = None
         self._send_stats = None
@@ -523,9 +539,10 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         # Rollout workers (and non-master workers that might receive) lazily bind an
         # embedded HTTP receiver once and reuse its port across steps.
         if not self.is_master and self._receiver is None:
-            bind_ip = _get_node_ip()
+            bind_ip = self.receiver_ip or _get_node_ip()
             self._receiver = _BucketHTTPReceiver(
                 bind_ip=bind_ip,
+                listen_ip=self.receiver_ip,
                 max_queue_items=self.max_queue_items,
                 http_timeout=self.http_timeout,
                 max_retries=self.max_retries,
@@ -612,14 +629,9 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
     # ------------------------------------------------------------------ #
     # Per-tensor snapshots and wire codecs
     # ------------------------------------------------------------------ #
-    def _encode_chunk_for_wire(
-        self, name: str, shape: torch.Size, dtype: torch.dtype, raw_bytes: bytes
-    ) -> tuple[str, bytes]:
-        """Return (codec, wire_bytes) for one whole tensor when delta is enabled."""
-        shape_t = tuple(int(d) for d in shape)
+    def _encode_cpu(self, shape_t, dtype, raw_bytes, prev, stats):
+        """Only private CPU bytes and task-local counters enter a codec thread."""
         dtype_s = str(dtype)
-        prev = self._sender_snapshot.get(name)
-        self._sender_snapshot[name] = (shape_t, dtype_s, raw_bytes)
         if (
             not self.enable_delta
             or prev is None
@@ -630,9 +642,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             return "raw", raw_bytes
 
         if self.delta_codec == "tile_uint16" and dtype != torch.bfloat16:
-            add(self._send_stats, "unsupported_dtype_bytes", len(raw_bytes))
+            add(stats, "unsupported_dtype_bytes", len(raw_bytes))
             return "raw", raw_bytes
-        stats = self._send_stats
         if stats is not None and self.count_changes:
             # Measure the extra diagnostic scan separately. Count storage bits, not numeric deltas.
             start = time.perf_counter()
@@ -649,29 +660,121 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             finish(stats, "count_seconds", start)
         return encode_wire(prev[2], raw_bytes, self.delta_codec, stats=stats, zlib_level=self.delta_zlib_level)
 
-    def _decode_tensor_from_wire(
-        self, name: str, shape: torch.Size, dtype: torch.dtype, codec: str, wire_bytes: bytes
-    ) -> torch.Tensor:
+    def _decode_cpu(self, name, shape, dtype, codec, wire_bytes, prev, stats):
+        """Decode without publishing the snapshot or touching accelerator state."""
         shape_t, dtype_s = tuple(shape), str(dtype)
-        prev = self._receiver_snapshot.get(name)
         if codec != "raw" and (prev is None or prev[:2] != (shape_t, dtype_s)):
             raise RuntimeError(f"[crossdc_http] received {codec} delta for {name} without matching snapshot")
         base = prev[2] if prev is not None else None
         if codec == "tile_uint16" and self.tile_buffered_decode:
-            full_bytes = tile_uint16.decode_snapshot(wire_bytes, base, stats=self.receive_stats)
+            full_bytes = tile_uint16.decode_snapshot(wire_bytes, base, stats=stats)
         else:
             # Other codecs retain their bytes API, including across a codec switch.
             if isinstance(base, memoryview) and codec != "raw":
                 base = base.tobytes()
-            full_bytes = decode_wire(codec, wire_bytes, base, stats=self.receive_stats)
+            full_bytes = decode_wire(codec, wire_bytes, base, stats=stats)
         if len(full_bytes) != shape.numel() * dtype.itemsize:
             raise ValueError(f"[crossdc_http] invalid reconstructed length for {name}")
-        start = time.perf_counter() if self.receive_stats is not None else 0.0
+        start = time.perf_counter() if stats is not None else 0.0
         tensor = _bytes_to_uint8_tensor(full_bytes).view(dtype).view(shape)
-        finish(self.receive_stats, "output_copy_seconds", start)
+        finish(stats, "output_copy_seconds", start)
+        return tensor, (shape_t, dtype_s, full_bytes)
+
+    def _decode_tensor_from_wire(
+        self, name: str, shape: torch.Size, dtype: torch.dtype, codec: str, wire_bytes: bytes
+    ) -> torch.Tensor:
+        tensor, snapshot = self._decode_cpu(
+            name, shape, dtype, codec, wire_bytes, self._receiver_snapshot.get(name), self.receive_stats
+        )
         if self.enable_delta:
-            self._receiver_snapshot[name] = (shape_t, dtype_s, full_bytes)
+            self._receiver_snapshot[name] = snapshot
         return tensor
+
+    async def _encoded_tensors(self, weights, pool, stats):
+        """Bound outstanding raw tensors and publish results in export order, including repeated names."""
+        pending = deque()
+        names = set()
+        loop = asyncio.get_running_loop()
+
+        async def take():
+            name, shape, dtype, raw, future, counters = pending.popleft()
+            start = time.perf_counter() if stats is not None else 0.0
+            codec, encoded = await future
+            finish(stats, "encode_wait_seconds", start)
+            if counters is not None:
+                for key, value in counters.items():
+                    add(stats, key, value)
+            names.remove(name)
+            self._sender_snapshot[name] = (tuple(shape), str(dtype), raw)
+            return name, shape, dtype, len(raw), codec, encoded
+
+        try:
+            async for name, weight in ensure_async_iterator(weights):
+                while name in names:
+                    yield await take()
+                start = time.perf_counter() if stats is not None else 0.0
+                raw = _tensor_to_bytes_cpu(weight)
+                finish(stats, "device_to_cpu_seconds", start)
+                shape, dtype = weight.shape, weight.dtype
+                prev = self._sender_snapshot.get(name)
+                if pool is None:
+                    codec, encoded = self._encode_cpu(tuple(shape), dtype, raw, prev, stats)
+                    self._sender_snapshot[name] = (tuple(shape), str(dtype), raw)
+                    yield name, shape, dtype, len(raw), codec, encoded
+                    continue
+                counters = {} if stats is not None else None
+                future = loop.run_in_executor(pool, self._encode_cpu, tuple(shape), dtype, raw, prev, counters)
+                pending.append((name, shape, dtype, raw, future, counters))
+                names.add(name)
+                if len(pending) == self.encode_workers:
+                    yield await take()
+            while pending:
+                yield await take()
+        finally:
+            if pending:
+                await asyncio.gather(*(item[4] for item in pending), return_exceptions=True)
+
+    async def _decoded_bucket(self, item, pool, stats):
+        """Keep at most decode_workers writable outputs in flight; device copies stay on the caller."""
+        loop = asyncio.get_running_loop()
+        pending = deque()
+
+        def decode(name, tm, prev):
+            counters = {} if stats is not None else None
+            start = time.perf_counter() if counters is not None else 0.0
+            data = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
+            tensor, snapshot = self._decode_cpu(name, tm.shape, tm.dtype, item.codec, data, prev, counters)
+            finish(counters, "reconstruct_seconds", start)
+            return tensor, snapshot, counters
+
+        async def take():
+            name, future = pending.popleft()
+            start = time.perf_counter() if stats is not None else 0.0
+            tensor, snapshot, counters = await future
+            finish(stats, "decode_wait_seconds", start)
+            if counters is not None:
+                for key, value in counters.items():
+                    add(stats, key, value)
+            self._receiver_snapshot[name] = snapshot
+            return name, tensor
+
+        try:
+            for name, tm in item.bucket_meta.items():
+                if pool is None:
+                    start = time.perf_counter() if stats is not None else 0.0
+                    data = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
+                    tensor = self._decode_tensor_from_wire(name, tm.shape, tm.dtype, item.codec, data)
+                    finish(stats, "reconstruct_seconds", start)
+                    yield name, tensor
+                    continue
+                pending.append((name, loop.run_in_executor(pool, decode, name, tm, self._receiver_snapshot.get(name))))
+                if len(pending) == self.decode_workers:
+                    yield await take()
+            while pending:
+                yield await take()
+        finally:
+            if pending:
+                await asyncio.gather(*(future for _, future in pending), return_exceptions=True)
 
     # ------------------------------------------------------------------ #
     # Streaming send_weights / receive_weights
@@ -735,9 +838,11 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         step_id = int(global_steps) if global_steps is not None else self._step_counter
         limiter = _BandwidthLimiter(self.bandwidth_limit_mbps) if self.bandwidth_limit_mbps > 0 else None
 
+        is_seed = self.enable_delta and not self._sender_snapshot
         stats = self._send_stats = (
             dict.fromkeys(
                 (
+                    "encode_wait_seconds",
                     "diff_seconds",
                     "encode_seconds",
                     "compress_seconds",
@@ -816,42 +921,46 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 pending_chunks = []
                 pending_bytes = 0
 
-            async for name, weight in ensure_async_iterator(weights):
-                start = time.perf_counter() if stats is not None else 0.0
-                raw_bytes = _tensor_to_bytes_cpu(weight)
-                finish(stats, "device_to_cpu_seconds", start)
-                raw_total += len(raw_bytes)
-                num_tensors += 1
-                codec, encoded = self._encode_chunk_for_wire(name, weight.shape, weight.dtype, raw_bytes)
-                if codec != "raw":
-                    num_delta_tensors += 1
+            executor = ThreadPoolExecutor(self.encode_workers) if self.encode_workers > 1 else nullcontext()
+            try:
+                with executor as pool:
+                    async with aclosing(self._encoded_tensors(weights, pool, stats)) as tensors:
+                        async for name, shape, dtype, raw_size, codec, encoded in tensors:
+                            raw_total += raw_size
+                            num_tensors += 1
+                            if codec != "raw":
+                                num_delta_tensors += 1
 
-                start = time.perf_counter() if stats is not None else 0.0
-                meta = TensorMeta(
-                    name=name,
-                    shape=weight.shape,
-                    dtype=weight.dtype,
-                    chunk_offset=0,
-                    chunk_size=len(encoded),
-                    offset=pending_bytes,
-                )
-                entry_bytes = _entry_size(meta)
-                finish(stats, "pack_seconds", start)
-                if pending_meta and (
-                    codec != pending_codec
-                    or pending_bytes + len(encoded) > self.bucket_size
-                    or meta_bytes + entry_bytes > _META_LIMIT
-                    or name in pending_meta
-                ):
-                    await _flush_pending(is_last=False)
-                    meta.offset = 0
-                meta_bytes += entry_bytes
-                pending_codec = codec
-                pending_meta[name] = meta
-                pending_chunks.append(encoded)
-                pending_bytes += len(encoded)
+                            start = time.perf_counter() if stats is not None else 0.0
+                            meta = TensorMeta(
+                                name=name,
+                                shape=shape,
+                                dtype=dtype,
+                                chunk_offset=0,
+                                chunk_size=len(encoded),
+                                offset=pending_bytes,
+                            )
+                            entry_bytes = _entry_size(meta)
+                            finish(stats, "pack_seconds", start)
+                            if pending_meta and (
+                                codec != pending_codec
+                                or pending_bytes + len(encoded) > self.bucket_size
+                                or meta_bytes + entry_bytes > _META_LIMIT
+                                or name in pending_meta
+                            ):
+                                await _flush_pending(is_last=False)
+                                meta.offset = 0
+                            meta_bytes += entry_bytes
+                            pending_codec = codec
+                            pending_meta[name] = meta
+                            pending_chunks.append(encoded)
+                            pending_bytes += len(encoded)
 
-            await _flush_pending(is_last=True)
+                    await _flush_pending(is_last=True)
+            except (Exception, asyncio.CancelledError):
+                # A partially sent step is not a safe sender baseline. Reseed on the next attempt.
+                self._sender_snapshot.clear()
+                raise
         else:
             # Dense streaming mode: split tensors > bucket_size via verl's split_weight_chunks.
             bucket_meta: dict[str, TensorMeta] = {}
@@ -915,7 +1024,10 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 wire_bytes=wire_total,
                 tensors=num_tensors,
                 count_changes=int(self.count_changes),
-                seed=int(self.enable_delta and self._step_counter == 1),
+                encode_workers=self.encode_workers,
+                decode_workers=self.decode_workers,
+                tile_buffered_decode=int(self.tile_buffered_decode),
+                seed=int(is_seed),
             )
         ratio = (wire_total / raw_total) if raw_total > 0 else 1.0
         eff_mbps = (wire_total * 8.0) / elapsed / 1_000_000.0
@@ -977,6 +1089,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         stats = self.receive_stats = (
             dict.fromkeys(
                 (
+                    "decode_wait_seconds",
                     "decode_seconds",
                     "decompress_seconds",
                     "apply_seconds",
@@ -1010,16 +1123,15 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             return tensor
 
         if self.enable_delta:
-            while True:
-                item = await next_bucket()
-                for name, tm in item.bucket_meta.items():
-                    start = time.perf_counter() if stats is not None else 0.0
-                    wire_slice = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
-                    tensor = self._decode_tensor_from_wire(name, tm.shape, tm.dtype, item.codec, wire_slice)
-                    finish(stats, "reconstruct_seconds", start)
-                    yield name, to_device(tensor)
-                if item.is_last:
-                    break
+            executor = ThreadPoolExecutor(self.decode_workers) if self.decode_workers > 1 else nullcontext()
+            with executor as pool:
+                while True:
+                    item = await next_bucket()
+                    async with aclosing(self._decoded_bucket(item, pool, stats)) as decoded:
+                        async for name, tensor in decoded:
+                            yield name, to_device(tensor)
+                    if item.is_last:
+                        break
             return
 
         async def _chunk_gen() -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:

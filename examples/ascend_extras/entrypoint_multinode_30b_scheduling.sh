@@ -682,6 +682,8 @@ run_job() {
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.delta_codec="${DELTA_CODEC}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile="${CROSSDC_PROFILE}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.count_changes="${CROSSDC_COUNT_CHANGES:-False}" \
+      +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.encode_workers="${CROSSDC_ENCODE_WORKERS:-1}" \
+      +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.decode_workers="${CROSSDC_DECODE_WORKERS:-1}" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile_csv="${OUT_DIR}/${job_id}_sync.csv" \
       +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.bandwidth_limit_mbps="${BW_MBPS}" \
       ray_kwargs.ray_init.address="${ray_addr}" \

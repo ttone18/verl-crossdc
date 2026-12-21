@@ -140,6 +140,71 @@ are unchanged. Use a fresh profile CSV path: the receiver schema has new fields.
   The first three are subparts of `max_apply_seconds`, not additional latency.
   For an unmodified tensor, the adapter copy still occurs even on a snapshot hit.
 
+#### Paired HTTP replay: full vs Tile16-v1
+
+Freeze point: `de943da5e168d4201af1257fa2c2ee86be3226ac` defines the CPU codec
+(`NX16`, BF16, buffered, full writable CPU output). This is a versioned
+implementation reference, **not** a claim about the winner or a frozen hardware
+throughput. Codec sources and wire format have not changed. The scheduling layer
+now accepts `encode_workers` and `decode_workers` in `engine_kwargs.crossdc_http`.
+Both default to 1. Values above 1 require `enable_delta=True, delta_codec=tile_uint16`.
+The Ascend scripts expose `CROSSDC_ENCODE_WORKERS` and `CROSSDC_DECODE_WORKERS`.
+Keep both at 1 for a dense baseline.
+
+CPU pools live for a single synchronization. The sender stages one tensor at a
+time on the caller, then overlaps CPU work across a bounded window of tensors.
+It drains results in export order and awaits each POST. The receiver parallelizes
+independent tensors **within each bucket** and yields them in order, keeping device
+copies on the caller. This is not fully asynchronous HTTP or direct device scatter.
+The bound is a tensor count, not a byte limit. Budget for full snapshots, in-flight
+outputs and staging. If a sync fails, abort the experiment and restart from seed;
+per-tensor publication does not implement atomic multi-replica rollback.
+
+Run from a checkout with a working verl environment (PyTorch with Gloo, Ray and
+verl dependencies; unlike the codec microbench this needs more than NumPy).
+Use a trusted isolated network. HTTP and Gloo do not authenticate peers. No
+model files, accelerator, Ray cluster, inference engine or traffic shaping are needed.
+
+```bash
+# Single host, two CPU processes, IPv4 loopback. Pick a free rendezvous port.
+python3 -m torch.distributed.run --nnodes=1 --nproc-per-node=2 \
+    --master-addr=127.0.0.1 --master-port=29683 scripts/benchmark_crossdc_http.py \
+    --tensor-mib 21 --tensors 16 --rates 0.01 --patterns uniform clustered \
+    --bucket-mib 2 --full-bucket-mib 84 --pairs 1:1 2:2 4:2 \
+    --warmup 1 --repeats 5 --output http_336.csv
+```
+
+This writes 40 rows on rank 0 (2 patterns × 5 repeats × full and 3 worker
+pairs). Each rank generates identical old/new synthetic states from the same seed.
+Each variant seeds independently and alternates the versions. Order is shuffled
+within a repeat. Only CPU tensors are compared, bit-for-bit, after stopping timers.
+Allow multiple GiB per process: every delta variant retains its own base. The example
+uses different body targets to obtain roughly four requests for both methods at
+1% density. Check `buckets` rather than assuming equal counts. Also run a separate
+same-byte-limit control (e.g. `--bucket-mib 84` without `--full-bucket-mib`).
+A single delta bucket cannot overlap its decode with the next POST.
+
+For two hosts, run the same command on both with `--nnodes=2 --nproc-per-node=1`,
+`--master-addr=<sender IPv4>` and `--node-rank=0` on the sender or `--node-rank=1`
+on the receiver. Set `CROSSDC_RECEIVER_IP` on the receiver to its own reachable
+IPv4 address. Gloo rendezvous and negotiated ports plus the HTTP receiver's dynamic
+port must be routable. Use matching Python, NumPy and PyTorch versions. For a local
+tree forwarding test use `--nproc-per-node=3` on one host. With just one receiver
+there is no intra-DC forwarding. Localhost results are not WAN measurements.
+
+* `http_to_cpu_seconds` is the maximum local elapsed time from a distributed
+  start barrier until the last POST completes or all receiver CPU tensors are
+  ready. Barrier skew remains possible. Gloo coordinates barriers and reports;
+  weight data uses HTTP only. `receive_tail_seconds` is the positive difference
+  between slowest receiver duration and sender duration, not an overlap ratio.
+* Compare paired full and Tile16 rows by size, rate, pattern and repeat. Separate
+  `--profile` runs add diagnostics. Threaded per-tensor timings are sums of worker
+  durations, not wall time. `encode_wait_seconds` and `max_decode_wait_seconds`
+  measure waits on ordered results. Dense-only-inapplicable reconstruction fields
+  are blank. Do not add timing windows together. Use a fresh CSV path per run.
+* The existing training scripts measure a different boundary (`e2e_sync_seconds`)
+  that also includes rollout orchestration. Do not substitute the replay timer for it.
+
 **Optional training runs** require an isolated Ascend allocation, the existing
 NexScheduler setup and the model/data paths in
 `examples/ascend_extras/run_separate_async_crossdc_e2e.sh`. This existing launcher

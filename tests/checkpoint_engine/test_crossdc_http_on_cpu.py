@@ -387,6 +387,74 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
                 for engine in actors + rollouts:
                     engine.close()
 
+    def test_parallel_tile16_preserves_order_versions_and_metrics(self):
+        mod, _ = _load_crossdc_engine_module()
+        cls = mod.CrossDCHttpCheckpointEngine
+        for enc, dec in ((2, 2), (4, 2)):
+            actors, receivers = self._wire_cluster(
+                cls,
+                2,
+                2,
+                bucket_size=1 << 20,
+                enable_delta=True,
+                delta_codec="tile_uint16",
+                encode_workers=enc,
+                decode_workers=dec,
+                profile=True,
+                count_changes=True,
+            )
+            try:
+                tensors = {f"w{i}": torch.zeros(262144, dtype=torch.bfloat16) for i in range(7)}
+                seed, _ = self._run_sync_round(actors, receivers, tensors, 0)
+                self.assertGreater(seed["crossdc_http/buckets"], 1)
+                for step in (1, 2, 3):
+                    for i, tensor in enumerate(tensors.values()):
+                        tensor[i + step] = step
+                    if step == 2:
+                        tensors["w3"].fill_(100)
+                    stats, outputs = self._run_sync_round(actors, receivers, tensors, step)
+                    self.assertEqual(stats["crossdc_http/encode_workers"], enc)
+                    self.assertEqual(stats["crossdc_http/decode_workers"], dec)
+                    self.assertEqual(stats["crossdc_http/compared_elements"], 7 * 262144)
+                    self.assertEqual(stats["crossdc_http/changed_elements"], 6 + 262144 if step == 2 else 7)
+                    self.assertEqual(stats["crossdc_http/raw_fallbacks"], int(step == 2))
+                    self.assertEqual(stats["crossdc_http/tile_count"], 28)
+                    self.assertGreater(stats["crossdc_http/encode_wait_seconds"], 0)
+                    for eng, output in zip(receivers, outputs, strict=True):
+                        self.assertEqual(list(output), list(tensors))
+                        self.assertGreater(eng.receive_stats["decode_wait_seconds"], 0)
+                        self.assertGreater(eng.receive_stats["output_copy_seconds"], 0)
+                        for name, weight in tensors.items():
+                            self.assertTrue(torch.equal(output[name].view(torch.int16), weight.view(torch.int16)))
+            finally:
+                for engine in actors + receivers:
+                    engine.close()
+
+    def test_invalid_parallel_configuration(self):
+        mod, _ = _load_crossdc_engine_module()
+        for opts in ({"encode_workers": 0}, {"decode_workers": -1}, {"decode_workers": 2}):
+            with self.assertRaises(ValueError):
+                mod.CrossDCHttpCheckpointEngine(bucket_size=1 << 20, **opts)
+
+    def test_failed_parallel_export_discards_partial_baseline(self):
+        mod, _ = _load_crossdc_engine_module()
+        engine = mod.CrossDCHttpCheckpointEngine(
+            bucket_size=1 << 20, enable_delta=True, delta_codec="tile_uint16", encode_workers=2, is_master=True
+        )
+        engine.init_process_group(rank=0, world_size=1, rollout_urls=[])
+
+        def bad_source():
+            for i in range(3):
+                yield str(i), torch.zeros(16, dtype=torch.bfloat16)
+            raise ValueError("interrupted export")
+
+        try:
+            with self.assertRaisesRegex(ValueError, "interrupted export"):
+                asyncio.run(engine.send_weights(bad_source(), 1))
+            self.assertEqual(engine._sender_snapshot, {})
+        finally:
+            engine.close()
+
     def test_receiver_stalled_consumer_does_not_false_ack_retries(self):
         import json
 
