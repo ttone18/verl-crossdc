@@ -61,6 +61,10 @@ USER_TRAIN_FILE_B="${TRAIN_FILE_B:-}"
 USER_VAL_FILE_B="${VAL_FILE_B:-}"
 USER_MAX_RESP_B="${MAX_RESP_B:-}"
 USER_ROLLOUT_N_B="${ROLLOUT_N_B:-}"
+USER_TRAIN_FILE_C="${TRAIN_FILE_C:-}"
+USER_VAL_FILE_C="${VAL_FILE_C:-}"
+USER_MAX_RESP_C="${MAX_RESP_C:-}"
+USER_ROLLOUT_N_C="${ROLLOUT_N_C:-}"
 TRAIN_FILE_A="${TRAIN_FILE_A:-${DATA_BASE}/datas/DAPO-Math-17k-Processed/processed/train-00000-of-00001.parquet}"
 VAL_FILE_A="${VAL_FILE_A:-${DATA_BASE}/datas/M2PO-main/data/math500/test.parquet}"
 # Fallback dataset checks if DATA_BASE path is absent on some host
@@ -87,12 +91,18 @@ fi
 
 # Experiment & scheduling knobs
 EXP_MODE="${EXP_MODE:-shared}"                # shared | split_exclusive | job_serial
+NUM_JOBS="${NUM_JOBS:-2}"                     # 2 (default 4-node shared / 6-node excl) or 3 (5-node shared)
 SCHED_POLICY="${SCHED_POLICY:-hrrs}"          # hrrs | fcfs | srpt
 SWITCH_COST_WEIGHT="${SWITCH_COST_WEIGHT:-1.0}"
 STEPS_A="${STEPS_A:-20}"
 STEPS_B="${STEPS_B:-20}"
+STEPS_C="${STEPS_C:-20}"
 SCHED_PORT="${SCHED_PORT:-8095}"
 NPUS_PER_NODE="${NPUS_PER_NODE:-8}"
+if [[ "${NUM_JOBS}" != "2" && "${NUM_JOBS}" != "3" ]]; then
+  echo "[multinode-30b][FATAL] NUM_JOBS must be 2 or 3, got ${NUM_JOBS}" >&2
+  exit 1
+fi
 
 # Sync options (keep delta=False when benchmarking scheduling alone)
 FORWARD_MODE="${FORWARD_MODE:-tree}"
@@ -155,25 +165,51 @@ if [[ "${HOMOGENEOUS_WORKLOAD}" == "1" ]]; then
   VAL_FILE_B="${USER_VAL_FILE_B:-${VAL_FILE_A}}"
   MAX_RESP_B="${USER_MAX_RESP_B:-${MAX_RESP_A}}"
   ROLLOUT_N_B="${USER_ROLLOUT_N_B:-${ROLLOUT_N_A}}"
+  TRAIN_FILE_C="${USER_TRAIN_FILE_C:-${TRAIN_FILE_A}}"
+  VAL_FILE_C="${USER_VAL_FILE_C:-${VAL_FILE_A}}"
+  MAX_RESP_C="${USER_MAX_RESP_C:-${MAX_RESP_A}}"
+  ROLLOUT_N_C="${USER_ROLLOUT_N_C:-${ROLLOUT_N_A}}"
 else
-  TRAIN_FILE_B="${USER_TRAIN_FILE_B:-${MODEL_BASE}/data/gsm8k_train_verl.parquet}"
-  VAL_FILE_B="${USER_VAL_FILE_B:-${MODEL_BASE}/data/gsm8k_test_verl.parquet}"
-  MAX_RESP_B="${USER_MAX_RESP_B:-2048}"
-  ROLLOUT_N_B="${USER_ROLLOUT_N_B:-4}"
+  # Asymmetric 2-job (A=heavy DAPO, B=light GSM8K) or 3-job (A=heavy DAPO, B=medium DAPO, C=light GSM8K)
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    TRAIN_FILE_B="${USER_TRAIN_FILE_B:-${TRAIN_FILE_A}}"
+    VAL_FILE_B="${USER_VAL_FILE_B:-${VAL_FILE_A}}"
+    MAX_RESP_B="${USER_MAX_RESP_B:-2048}"
+    ROLLOUT_N_B="${USER_ROLLOUT_N_B:-4}"
+    TRAIN_FILE_C="${USER_TRAIN_FILE_C:-${MODEL_BASE}/data/gsm8k_train_verl.parquet}"
+    VAL_FILE_C="${USER_VAL_FILE_C:-${MODEL_BASE}/data/gsm8k_test_verl.parquet}"
+    MAX_RESP_C="${USER_MAX_RESP_C:-1024}"
+    ROLLOUT_N_C="${USER_ROLLOUT_N_C:-4}"
+  else
+    TRAIN_FILE_B="${USER_TRAIN_FILE_B:-${MODEL_BASE}/data/gsm8k_train_verl.parquet}"
+    VAL_FILE_B="${USER_VAL_FILE_B:-${MODEL_BASE}/data/gsm8k_test_verl.parquet}"
+    MAX_RESP_B="${USER_MAX_RESP_B:-2048}"
+    ROLLOUT_N_B="${USER_ROLLOUT_N_B:-4}"
+    TRAIN_FILE_C="${USER_TRAIN_FILE_C:-${TRAIN_FILE_B}}"
+    VAL_FILE_C="${USER_VAL_FILE_C:-${VAL_FILE_B}}"
+    MAX_RESP_C="${USER_MAX_RESP_C:-${MAX_RESP_B}}"
+    ROLLOUT_N_C="${USER_ROLLOUT_N_C:-${ROLLOUT_N_B}}"
+  fi
 fi
 CPUS_PER_RAY="${CPUS_PER_RAY:-48}"
 ROLLOUT_TP="${ROLLOUT_TP:-4}"
 BATCH_SIZE_A="${BATCH_SIZE_A:-32}"
 BATCH_SIZE_B="${BATCH_SIZE_B:-32}"
+BATCH_SIZE_C="${BATCH_SIZE_C:-32}"
 PARAM_SYNC_STEP="${PARAM_SYNC_STEP:-1}"
 MINI_BATCH_SIZE_A="${MINI_BATCH_SIZE_A:-$((BATCH_SIZE_A / PARAM_SYNC_STEP))}"
 MINI_BATCH_SIZE_B="${MINI_BATCH_SIZE_B:-$((BATCH_SIZE_B / PARAM_SYNC_STEP))}"
+MINI_BATCH_SIZE_C="${MINI_BATCH_SIZE_C:-$((BATCH_SIZE_C / PARAM_SYNC_STEP))}"
 MICRO_BSZ="${MICRO_BSZ:-2}"
 PPO_MAX_TOKEN_LEN="${PPO_MAX_TOKEN_LEN:-16384}"
 BUCKET_MB="${BUCKET_MB:-256}"
 
 EXP_BASE_DIR="${EXP_BASE_DIR:-/root/work/exp}"
-EXP_TAG="${EXP_TAG:-qwen30b_${EXP_MODE}_${SCHED_POLICY}_$(date +%Y%m%d_%H%M%S)}"
+if [[ "${NUM_JOBS}" -ge 3 ]]; then
+  EXP_TAG="${EXP_TAG:-qwen30b_${NUM_JOBS}job_${EXP_MODE}_${SCHED_POLICY}_$(date +%Y%m%d_%H%M%S)}"
+else
+  EXP_TAG="${EXP_TAG:-qwen30b_${EXP_MODE}_${SCHED_POLICY}_$(date +%Y%m%d_%H%M%S)}"
+fi
 OUT_DIR="${OUT_DIR:-${EXP_BASE_DIR}/${EXP_TAG}}"
 
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
@@ -231,36 +267,45 @@ else
 fi
 echo "[multinode-30b] resolved NODE_INDEX=${NODE_INDEX} (env RANK=${NODE_RANK_GLOBAL}, host=${HOST})"
 
-# Partition nodes into Job A and Job B clusters:
-# SHARED_TRAIN_POOL=1 (TaaS §6.2 physical shared training pool):
-#   4-node layout (T=2, R=1): [0,1]=shared train (Ray-A & Ray-B), [2]=A-rollout, [3]=B-rollout
-#   3-node layout (T=1, R=1): [0]=shared train (Ray-A & Ray-B),   [1]=A-rollout, [2]=B-rollout
-# SHARED_TRAIN_POOL=0 (exclusive trainer nodes per job):
+# Partition nodes into Job A, Job B (and optional Job C when NUM_JOBS=3) clusters:
+# SHARED_TRAIN_POOL=1 (TaaS §6.2/6.3 physical shared training pool):
+#   4-node 2-job (T=2, R=1): [0,1]=shared train (Ray-A/B),     [2]=A-rollout, [3]=B-rollout
+#   5-node 3-job (T=2, R=1): [0,1]=shared train (Ray-A/B/C),   [2]=A-rollout, [3]=B-rollout, [4]=C-rollout
+#   3-node 2-job (T=1, R=1): [0]=shared train (Ray-A/B),       [1]=A-rollout, [2]=B-rollout
+# SHARED_TRAIN_POOL=0 (exclusive trainer nodes per job, NUM_JOBS=2):
 #   4-node layout (T=1, R=1): [0]=A-train(head-A), [1]=B-train(head-B), [2]=A-rollout, [3]=B-rollout
 #   6-node layout (T=2, R=1): [0,1]=A-train(head-A=[0]), [2,3]=B-train(head-B=[2]), [4]=A-rollout, [5]=B-rollout
 TRAIN_NODE_RES=""
 ROLLOUT_NODE_RES=""
+HEAD_C_IDX=0
 if [[ "${SHARED_TRAIN_POOL}" == "1" ]]; then
-  NEEDED_NODES=$(( TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB * 2 ))
+  NEEDED_NODES=$(( TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB * NUM_JOBS ))
   if [[ "${TOTAL_NODES}" -lt "${NEEDED_NODES}" ]]; then
-    echo "[multinode-30b][FATAL] Shared mode needs ${NEEDED_NODES} nodes (${TRAIN_NODES_PER_JOB}+2*${ROLLOUT_NODES_PER_JOB}), got ${TOTAL_NODES}: ${NODES[*]}" >&2
+    echo "[multinode-30b][FATAL] Shared mode (${NUM_JOBS} jobs) needs ${NEEDED_NODES} nodes (${TRAIN_NODES_PER_JOB}+${NUM_JOBS}*${ROLLOUT_NODES_PER_JOB}), got ${TOTAL_NODES}: ${NODES[*]}" >&2
     exit 1
   fi
   HEAD_A_IDX=0
   HEAD_B_IDX=0
+  HEAD_C_IDX=0
   TRAIN_NODE_RES="verl_train"
   ROLLOUT_NODE_RES="verl_rollout"
   B_ROLLOUT_START=$(( TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB ))
+  C_ROLLOUT_START=$(( TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB * 2 ))
   ROLE_FOR_NODE() {
     local idx="$1"
     if [[ "${idx}" -eq 0 ]]; then echo "shared:head"
     elif [[ "${idx}" -lt "${TRAIN_NODES_PER_JOB}" ]]; then echo "shared:worker"
     elif [[ "${idx}" -lt "${B_ROLLOUT_START}" ]]; then echo "A:rollout"
-    elif [[ "${idx}" -lt "${NEEDED_NODES}" ]]; then echo "B:rollout"
+    elif [[ "${idx}" -lt "${C_ROLLOUT_START}" ]]; then echo "B:rollout"
+    elif [[ "${NUM_JOBS}" -ge 3 && "${idx}" -lt "${NEEDED_NODES}" ]]; then echo "C:rollout"
     else echo "idle"
     fi
   }
 else
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    echo "[multinode-30b][FATAL] NUM_JOBS=3 requires SHARED_TRAIN_POOL=1" >&2
+    exit 1
+  fi
   NEEDED_NODES=$(( (TRAIN_NODES_PER_JOB + ROLLOUT_NODES_PER_JOB) * 2 ))
   if [[ "${TOTAL_NODES}" -lt "${NEEDED_NODES}" ]]; then
     echo "[multinode-30b][FATAL] Need ${NEEDED_NODES} nodes (2*(${TRAIN_NODES_PER_JOB}+${ROLLOUT_NODES_PER_JOB})), got ${TOTAL_NODES}: ${NODES[*]}" >&2
@@ -299,21 +344,32 @@ fi
 
 HEAD_A_HOST="${NODES[${HEAD_A_IDX}]}"
 HEAD_B_HOST="${NODES[${HEAD_B_IDX}]}"
+HEAD_C_HOST="${NODES[${HEAD_C_IDX}]}"
 SCHED_HOST="${NODES[0]}"
 RAY_PORT_A="${RAY_PORT_A:-6401}"
 RAY_PORT_B="${RAY_PORT_B:-6402}"
+RAY_PORT_C="${RAY_PORT_C:-6403}"
 RAY_TMP_A="/tmp/ra_$$"
 RAY_TMP_B="/tmp/rb_$$"
+RAY_TMP_C="/tmp/rc_$$"
 MY_ROLE="$(ROLE_FOR_NODE "${NODE_INDEX}")"
 
 # Only the orchestrator node creates OUT_DIR and preflight-checks dataset paths.
 if [[ "${MY_ROLE}" == "shared:head" || "${MY_ROLE}" == "A:head" ]]; then
   mkdir -p "${OUT_DIR}"
-  for _path_spec in \
-    "TRAIN_FILE_A:${TRAIN_FILE_A}" \
-    "VAL_FILE_A:${VAL_FILE_A}" \
-    "TRAIN_FILE_B:${TRAIN_FILE_B}" \
-    "VAL_FILE_B:${VAL_FILE_B}"; do
+  _path_specs=(
+    "TRAIN_FILE_A:${TRAIN_FILE_A}"
+    "VAL_FILE_A:${VAL_FILE_A}"
+    "TRAIN_FILE_B:${TRAIN_FILE_B}"
+    "VAL_FILE_B:${VAL_FILE_B}"
+  )
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    _path_specs+=(
+      "TRAIN_FILE_C:${TRAIN_FILE_C}"
+      "VAL_FILE_C:${VAL_FILE_C}"
+    )
+  fi
+  for _path_spec in "${_path_specs[@]}"; do
     _name="${_path_spec%%:*}"
     _path="${_path_spec#*:}"
     if [[ ! -e "${_path}" ]]; then
@@ -323,11 +379,11 @@ if [[ "${MY_ROLE}" == "shared:head" || "${MY_ROLE}" == "A:head" ]]; then
   done
 fi
 
-echo "[multinode-30b] host=${HOST} idx=${NODE_INDEX}/${TOTAL_NODES} (RANK=${NODE_RANK_GLOBAL}) role=${MY_ROLE} mode=${EXP_MODE} shared_pool=${SHARED_TRAIN_POOL} policy=${SCHED_POLICY}"
+echo "[multinode-30b] host=${HOST} idx=${NODE_INDEX}/${TOTAL_NODES} (RANK=${NODE_RANK_GLOBAL}) role=${MY_ROLE} mode=${EXP_MODE} num_jobs=${NUM_JOBS} shared_pool=${SHARED_TRAIN_POOL} policy=${SCHED_POLICY}"
 echo "[multinode-30b] nodes=${NODES[*]} needed=${NEEDED_NODES} homo=${HOMOGENEOUS_WORKLOAD}"
-echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${RAY_PORT_A} headB=${HEAD_B_HOST}:${RAY_PORT_B} OUT_DIR=${OUT_DIR}"
-echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} sync_holds_train=${SYNC_HOLDS_TRAIN} offload_policy=${OFFLOAD_POLICY} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B} nA=${ROLLOUT_N_A} nB=${ROLLOUT_N_B}"
-echo "[multinode-30b] data: trainA=${TRAIN_FILE_A} valA=${VAL_FILE_A} trainB=${TRAIN_FILE_B} valB=${VAL_FILE_B}"
+echo "[multinode-30b] sched=${SCHED_HOST}:${SCHED_PORT} headA=${HEAD_A_HOST}:${RAY_PORT_A} headB=${HEAD_B_HOST}:${RAY_PORT_B} headC=${HEAD_C_HOST}:${RAY_PORT_C} OUT_DIR=${OUT_DIR}"
+echo "[multinode-30b] train_nodes_per_job=${TRAIN_NODES_PER_JOB} rollout_nodes_per_job=${ROLLOUT_NODES_PER_JOB} train_pool=${TRAIN_POOL_GPUS} wan_slots=${WAN_POOL_SLOTS} sync_holds_train=${SYNC_HOLDS_TRAIN} offload_policy=${OFFLOAD_POLICY} thinking=${ENABLE_THINKING} prompt=${MAX_PROMPT_LEN} respA=${MAX_RESP_A} respB=${MAX_RESP_B} respC=${MAX_RESP_C} nA=${ROLLOUT_N_A} nB=${ROLLOUT_N_B} nC=${ROLLOUT_N_C}"
+echo "[multinode-30b] data: trainA=${TRAIN_FILE_A} valA=${VAL_FILE_A} trainB=${TRAIN_FILE_B} valB=${VAL_FILE_B} trainC=${TRAIN_FILE_C} valC=${VAL_FILE_C}"
 
 is_ipv4() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -431,6 +487,7 @@ wait_for_tcp_port() {
 
 HEAD_A_IP="$(resolve_ip "${HEAD_A_HOST}")"
 HEAD_B_IP="$(resolve_ip "${HEAD_B_HOST}")"
+HEAD_C_IP="$(resolve_ip "${HEAD_C_HOST}")"
 MY_IP="$(resolve_ip "${HOST}")"
 if ! is_ipv4 "${MY_IP}"; then
   _self_fb="$(get_self_ip "${HEAD_A_IP}")"
@@ -442,7 +499,10 @@ fi
 if ! is_ipv4 "${HEAD_B_IP}" && [[ "${NODE_INDEX}" -eq "${HEAD_B_IDX}" ]] && is_ipv4 "${MY_IP}"; then
   HEAD_B_IP="${MY_IP}"
 fi
-for _nip in "${MY_IP}" "${HEAD_A_IP}" "${HEAD_B_IP}"; do
+if ! is_ipv4 "${HEAD_C_IP}" && [[ "${NODE_INDEX}" -eq "${HEAD_C_IDX}" ]] && is_ipv4 "${MY_IP}"; then
+  HEAD_C_IP="${MY_IP}"
+fi
+for _nip in "${MY_IP}" "${HEAD_A_IP}" "${HEAD_B_IP}" "${HEAD_C_IP}"; do
   if is_ipv4 "${_nip}"; then
     case ",${NO_PROXY}," in
       *",${_nip},"*) ;;
@@ -450,7 +510,7 @@ for _nip in "${MY_IP}" "${HEAD_A_IP}" "${HEAD_B_IP}"; do
     esac
   fi
 done
-echo "[multinode-30b] resolved IPs: self=${MY_IP} headA=${HEAD_A_IP} headB=${HEAD_B_IP}"
+echo "[multinode-30b] resolved IPs: self=${MY_IP} headA=${HEAD_A_IP} headB=${HEAD_B_IP} headC=${HEAD_C_IP}"
 [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]] && echo "[multinode-30b] COORD_DIR=${COORD_DIR}"
 
 # ------------------------------------------------------------------ #
@@ -505,10 +565,11 @@ run_ray_block() {
 if [[ "${MY_ROLE}" == "shared:worker" ]]; then
   trap 'ray stop --force >/dev/null 2>&1 || true' EXIT
   trap 'echo "[multinode-30b] role=${MY_ROLE} caught signal; stopping Ray and exiting 0"; ray stop --force >/dev/null 2>&1 || true; exit 0' TERM INT
-  mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
-  echo "[multinode-30b] Joining BOTH Ray-A (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B (${HEAD_B_IP}:${RAY_PORT_B}) as shared train worker ..."
+  mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}" "${RAY_TMP_C}"
+  echo "[multinode-30b] Joining Ray-A (${HEAD_A_IP}:${RAY_PORT_A}), Ray-B (${HEAD_B_IP}:${RAY_PORT_B})$( [[ "${NUM_JOBS}" -ge 3 ]] && printf ', Ray-C (%s:%s)' "${HEAD_C_IP}" "${RAY_PORT_C}" ) as shared train worker ..."
   wait_for_tcp_port "${HEAD_A_IP}" "${RAY_PORT_A}" 600
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
+  [[ "${NUM_JOBS}" -ge 3 ]] && wait_for_tcp_port "${HEAD_C_IP}" "${RAY_PORT_C}" 600
   T_WORKER_START=$(date +%s)
   "${RAY_ENV[@]}" ray start --address="${HEAD_A_IP}:${RAY_PORT_A}" --node-ip-address="${MY_IP}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
@@ -518,19 +579,30 @@ if [[ "${MY_ROLE}" == "shared:worker" ]]; then
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
   WPID_B=$!
+  WPID_C=""
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    "${RAY_ENV[@]}" ray start --address="${HEAD_C_IP}:${RAY_PORT_C}" --node-ip-address="${MY_IP}" --node-manager-port=6413 --object-manager-port=6423 \
+      --min-worker-port=22000 --max-worker-port=22999 --temp-dir="${RAY_TMP_C}" \
+      --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" --block &
+    WPID_C=$!
+  fi
   RC_WA=0
   RC_WB=0
+  RC_WC=0
   wait "${WPID_A}" || RC_WA=$?
   wait "${WPID_B}" || RC_WB=$?
+  if [[ -n "${WPID_C}" ]]; then
+    wait "${WPID_C}" || RC_WC=$?
+  fi
   ELAPSED_W=$(( $(date +%s) - T_WORKER_START ))
-  if [[ "${RC_WA}" -eq 0 && "${RC_WB}" -eq 0 ]]; then
+  if [[ "${RC_WA}" -eq 0 && "${RC_WB}" -eq 0 && "${RC_WC}" -eq 0 ]]; then
     exit 0
   fi
   if [[ "${ELAPSED_W}" -ge 30 ]]; then
-    echo "[multinode-30b] role=${MY_ROLE} Ray workers exited (rcA=${RC_WA}, rcB=${RC_WB}) after ${ELAPSED_W}s (cluster teardown); exiting 0"
+    echo "[multinode-30b] role=${MY_ROLE} Ray workers exited (rcA=${RC_WA}, rcB=${RC_WB}, rcC=${RC_WC}) after ${ELAPSED_W}s (cluster teardown); exiting 0"
     exit 0
   fi
-  echo "[multinode-30b][FATAL] role=${MY_ROLE} Ray workers exited early (rcA=${RC_WA}, rcB=${RC_WB}) after ${ELAPSED_W}s" >&2
+  echo "[multinode-30b][FATAL] role=${MY_ROLE} Ray workers exited early (rcA=${RC_WA}, rcB=${RC_WB}, rcC=${RC_WC}) after ${ELAPSED_W}s" >&2
   exit 1
 fi
 
@@ -551,6 +623,14 @@ if [[ "${MY_ROLE}" == "B:rollout" ]]; then
     export NO_PROXY="${HEAD_B_IP},${NO_PROXY}" no_proxy="${HEAD_B_IP},${no_proxy}"
   fi
   run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_B_IP}:${RAY_PORT_B}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_B}" \
+    --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
+fi
+
+if [[ "${MY_ROLE}" == "C:rollout" ]]; then
+  mkdir -p "${RAY_TMP_C}"
+  echo "[multinode-30b] Waiting for Ray-C head ${HEAD_C_IP}:${RAY_PORT_C} (rollout node) ..."
+  wait_for_tcp_port "${HEAD_C_IP}" "${RAY_PORT_C}" 600
+  run_ray_block "${RAY_ENV[@]}" ray start --address="${HEAD_C_IP}:${RAY_PORT_C}" --node-ip-address="${MY_IP}" --temp-dir="${RAY_TMP_C}" \
     --num-cpus="${CPUS_PER_RAY}" --resources="${ROLLOUT_RES_JSON}" --block
 fi
 
@@ -806,7 +886,7 @@ fi
 # ------------------------------------------------------------------ #
 # RANK=0 (shared:head or A:head): Orchestrate NexScheduler + Ray + Jobs
 # ------------------------------------------------------------------ #
-mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}"
+mkdir -p "${RAY_TMP_A}" "${RAY_TMP_B}" "${RAY_TMP_C}"
 SCHED_PID=""
 A_DONE_NORMAL=0
 cleanup() {
@@ -835,13 +915,18 @@ if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]]; then
 fi
 
 if [[ "${MY_ROLE}" == "shared:head" ]]; then
-  echo "[multinode-30b] Starting Ray-A head (${HEAD_A_IP}:${RAY_PORT_A}) and Ray-B head (${HEAD_B_IP}:${RAY_PORT_B}) on shared train head ${MY_IP} ..."
+  echo "[multinode-30b] Starting Ray-A (${HEAD_A_IP}:${RAY_PORT_A}), Ray-B (${HEAD_B_IP}:${RAY_PORT_B})$( [[ "${NUM_JOBS}" -ge 3 ]] && printf ', Ray-C (%s:%s)' "${HEAD_C_IP}" "${RAY_PORT_C}" ) on shared train head ${MY_IP} ..."
   "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
     --min-worker-port=20000 --max-worker-port=20999 --temp-dir="${RAY_TMP_A}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
   "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_B}" --node-manager-port=6412 --object-manager-port=6422 \
     --min-worker-port=21000 --max-worker-port=21999 --temp-dir="${RAY_TMP_B}" \
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_C}" --node-manager-port=6413 --object-manager-port=6423 \
+      --min-worker-port=22000 --max-worker-port=22999 --temp-dir="${RAY_TMP_C}" \
+      --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" --resources="${TRAIN_RES_JSON}" >/dev/null
+  fi
 else
   echo "[multinode-30b] Starting Ray-A head on ${HEAD_A_IP}:${RAY_PORT_A} ..."
   "${RAY_ENV[@]}" ray start --head --node-ip-address="${MY_IP}" --port="${RAY_PORT_A}" --node-manager-port=6411 --object-manager-port=6421 \
@@ -849,11 +934,15 @@ else
     --include-dashboard=false --num-cpus="${CPUS_PER_RAY}" >/dev/null
 fi
 
-# Wait until both Ray-A and Ray-B clusters have all expected nodes (and labels) joined.
+# Wait until all Ray clusters have expected nodes (and labels) joined.
 wait_for_ray_nodes "${HEAD_A_IP}:${RAY_PORT_A}" "${EXPECTED_NODES_PER_JOB}" 600
 if [[ "${HEAD_A_IDX}" -eq "${HEAD_B_IDX}" ]]; then
   wait_for_tcp_port "${HEAD_B_IP}" "${RAY_PORT_B}" 600
   wait_for_ray_nodes "${HEAD_B_IP}:${RAY_PORT_B}" "${EXPECTED_NODES_PER_JOB}" 600
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    wait_for_tcp_port "${HEAD_C_IP}" "${RAY_PORT_C}" 600
+    wait_for_ray_nodes "${HEAD_C_IP}:${RAY_PORT_C}" "${EXPECTED_NODES_PER_JOB}" 600
+  fi
 else
   # Ray-B head runs on a separate pod; wait for B:head's local readiness marker.
   waited=0
@@ -933,6 +1022,7 @@ fi
 T_START=$(date +%s)
 RC_A=0
 RC_B=0
+RC_C=0
 
 if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]]; then
   # Remote Ray-B head executes job-b locally; master executes job-a on Ray-A.
@@ -952,24 +1042,40 @@ if [[ "${HEAD_A_IDX}" -ne "${HEAD_B_IDX}" ]]; then
 elif [[ "${EXP_MODE}" == "job_serial" ]]; then
   run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" || RC_A=$?
   run_job "job-b" "${HEAD_B_IP}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" || RC_B=$?
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    run_job "job-c" "${HEAD_C_IP}:${RAY_PORT_C}" "${TRAIN_FILE_C}" "${VAL_FILE_C}" "${STEPS_C}" "${MAX_RESP_C}" "${ROLLOUT_N_C}" "${BATCH_SIZE_C}" "${MINI_BATCH_SIZE_C}" "off_policy" || RC_C=$?
+  fi
 else
   run_job "job-a" "${HEAD_A_IP}:${RAY_PORT_A}" "${TRAIN_FILE_A}" "${VAL_FILE_A}" "${STEPS_A}" "${MAX_RESP_A}" "${ROLLOUT_N_A}" "${BATCH_SIZE_A}" "${MINI_BATCH_SIZE_A}" "off_policy" &
   PID_A=$!
   sleep 5
   run_job "job-b" "${HEAD_B_IP}:${RAY_PORT_B}" "${TRAIN_FILE_B}" "${VAL_FILE_B}" "${STEPS_B}" "${MAX_RESP_B}" "${ROLLOUT_N_B}" "${BATCH_SIZE_B}" "${MINI_BATCH_SIZE_B}" "off_policy" &
   PID_B=$!
+  PID_C=""
+  if [[ "${NUM_JOBS}" -ge 3 ]]; then
+    sleep 5
+    run_job "job-c" "${HEAD_C_IP}:${RAY_PORT_C}" "${TRAIN_FILE_C}" "${VAL_FILE_C}" "${STEPS_C}" "${MAX_RESP_C}" "${ROLLOUT_N_C}" "${BATCH_SIZE_C}" "${MINI_BATCH_SIZE_C}" "off_policy" &
+    PID_C=$!
+  fi
   wait "${PID_A}" || RC_A=$?
   wait "${PID_B}" || RC_B=$?
+  if [[ -n "${PID_C}" ]]; then
+    wait "${PID_C}" || RC_C=$?
+  fi
 fi
 
 A_DONE_NORMAL=1
 
 T_END=$(date +%s)
 WALL_S=$((T_END - T_START))
-echo "[multinode-30b] Finished EXP_MODE=${EXP_MODE} policy=${SCHED_POLICY} wall=${WALL_S}s exit_a=${RC_A} exit_b=${RC_B}"
+echo "[multinode-30b] Finished EXP_MODE=${EXP_MODE} num_jobs=${NUM_JOBS} policy=${SCHED_POLICY} wall=${WALL_S}s exit_a=${RC_A} exit_b=${RC_B} exit_c=${RC_C}"
 
 ALLOC_NPUS=$((NEEDED_NODES * NPUS_PER_NODE))
-TOTAL_STEPS=$((STEPS_A + STEPS_B))
+if [[ "${NUM_JOBS}" -ge 3 ]]; then
+  TOTAL_STEPS=$((STEPS_A + STEPS_B + STEPS_C))
+else
+  TOTAL_STEPS=$((STEPS_A + STEPS_B))
+fi
 TIMELINE_ARG=""
 if [[ "${EXP_MODE}" == "shared" ]]; then
   curl -fsS --noproxy '*' "http://127.0.0.1:${SCHED_PORT}/phase/timeline" > "${OUT_DIR}/phase_timeline.json"
@@ -1035,6 +1141,6 @@ if tl_path:
 PY
 
 echo "[multinode-30b] TensorBoard logs under: ${OUT_DIR}/tb"
-if [[ "${RC_A}" -ne 0 || "${RC_B}" -ne 0 ]]; then
+if [[ "${RC_A}" -ne 0 || "${RC_B}" -ne 0 || "${RC_C}" -ne 0 ]]; then
   exit 1
 fi
