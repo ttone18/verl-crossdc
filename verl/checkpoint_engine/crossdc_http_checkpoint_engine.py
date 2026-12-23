@@ -241,6 +241,7 @@ class _BucketItem:
     codec: str  # "raw" or a registered wire codec
     bucket_meta: dict[str, TensorMeta]
     raw_bytes: bytes
+    sender_id: int = 0
 
 
 class _BucketHTTPReceiver:
@@ -264,9 +265,9 @@ class _BucketHTTPReceiver:
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff
         self._forward_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.forward_peers) or 1)))
-        self._committed_seqs: set[int] = set()
-        self._enqueued_seqs: set[int] = set()
-        self._in_flight_seqs: set[int] = set()
+        self._committed_seqs: set[tuple[int, int]] = set()
+        self._enqueued_seqs: set[tuple[int, int]] = set()
+        self._in_flight_seqs: set[tuple[int, int]] = set()
         self._seq_lock = threading.Lock()
         self._step_id: int | None = None
         self._closed = False
@@ -295,6 +296,8 @@ class _BucketHTTPReceiver:
                     self.end_headers()
                     return
                 seq: int | None = None
+                sender_id = 0
+                seq_key: tuple[int, int] | None = None
                 step_id: int | None = None
                 marked_in_flight = False
                 try:
@@ -303,6 +306,8 @@ class _BucketHTTPReceiver:
                     hdr_str = self.headers.get("X-Bucket-Meta", "{}")
                     hdr = json.loads(hdr_str)
                     seq = int(hdr["seq"])
+                    sender_id = int(hdr.get("sender_id", 0))
+                    seq_key = (sender_id, seq)
                     is_last = bool(hdr.get("is_last", False))
                     codec = str(hdr.get("codec", "raw"))
                     step_id = int(hdr.get("step", 0))
@@ -314,15 +319,17 @@ class _BucketHTTPReceiver:
                             receiver._committed_seqs.clear()
                             receiver._enqueued_seqs.clear()
                             receiver._in_flight_seqs.clear()
-                        if seq in receiver._committed_seqs:
+                        if seq_key in receiver._committed_seqs:
                             self._send_json(200, {"ok": True, "duplicate": True})
                             return
-                        if seq in receiver._in_flight_seqs:
-                            self._send_json(503, {"ok": False, "error": f"seq {seq} already in flight"})
+                        if seq_key in receiver._in_flight_seqs:
+                            self._send_json(
+                                503, {"ok": False, "error": f"sender={sender_id} seq={seq} already in flight"}
+                            )
                             return
-                        receiver._in_flight_seqs.add(seq)
+                        receiver._in_flight_seqs.add(seq_key)
                         marked_in_flight = True
-                        already_enqueued = seq in receiver._enqueued_seqs
+                        already_enqueued = seq_key in receiver._enqueued_seqs
 
                     # Cut-through intra-DC relay to downstream peers BEFORE/WITH local enqueue.
                     futs = []
@@ -349,24 +356,26 @@ class _BucketHTTPReceiver:
                                 codec=codec,
                                 bucket_meta=meta,
                                 raw_bytes=raw,
+                                sender_id=sender_id,
                             ),
                             timeout=put_timeout,
                         )
                         with receiver._seq_lock:
                             if receiver._step_id == step_id:
-                                receiver._enqueued_seqs.add(seq)
+                                receiver._enqueued_seqs.add(seq_key)
                     for fut in futs:
                         fut.result()
 
                     with receiver._seq_lock:
                         if receiver._step_id == step_id:
-                            receiver._committed_seqs.add(seq)
+                            receiver._committed_seqs.add(seq_key)
 
                     self._send_json(200, {"ok": True})
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "[crossdc_http] receiver do_POST failed (step=%s seq=%s): %r",
+                        "[crossdc_http] receiver do_POST failed (step=%s sender=%s seq=%s): %r",
                         step_id,
+                        sender_id,
                         seq,
                         exc,
                     )
@@ -375,10 +384,10 @@ class _BucketHTTPReceiver:
                     except Exception:
                         pass
                 finally:
-                    if marked_in_flight and seq is not None:
+                    if marked_in_flight and seq_key is not None:
                         with receiver._seq_lock:
                             if receiver._step_id == step_id:
-                                receiver._in_flight_seqs.discard(seq)
+                                receiver._in_flight_seqs.discard(seq_key)
 
         class _ReusableHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True
@@ -466,6 +475,10 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         or ``"xor_zlib"`` (byte-wise XOR + zlib).
       * ``tile_buffered_decode``: Keep private Tile16 snapshots without converting back to bytes.
       * ``encode_workers``, ``decode_workers``: Bounded CPU tensor parallelism for Tile16 (default 1).
+      * ``num_senders`` (int): Number of parallel actor sender streams ``P`` (default ``1``).
+        When ``num_senders > 1`` (clamped to ``actor_wg_world_size``), ``P`` actor ranks—spread
+        across distinct actor hosts when available—each encode and stream their ``1/P`` tensor
+        shard concurrently (``idx % P == sender_id``) while non-sender ranks drain the export.
       * ``profile``: Collect per-stage timings.
       * ``count_changes``: With profiling, collect changed bytes/elements (extra scan).
       * ``profile_csv``: Optional manager-side CSV path when profiling.
@@ -501,6 +514,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         tile_buffered_decode: bool = True,
         encode_workers: int = 1,
         decode_workers: int = 1,
+        num_senders: int = 1,
         receiver_ip: str | None = None,
     ) -> None:
         if forward_mode not in ("direct", "chain", "tree"):
@@ -508,6 +522,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         valid_codecs = WIRE_CODECS
         if delta_codec not in valid_codecs:
             raise ValueError(f"delta_codec must be one of {valid_codecs}, got {delta_codec!r}")
+        if type(num_senders) is not int or num_senders < 1:
+            raise ValueError("num_senders must be a positive integer")
         self.bucket_size = max(1 << 20, int(bucket_size))
         self.is_master = bool(is_master)
         self.forward_mode = forward_mode
@@ -530,6 +546,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             raise ValueError("CPU worker pools require enable_delta=True and delta_codec=tile_uint16")
         self.encode_workers = encode_workers
         self.decode_workers = decode_workers
+        self.num_senders = num_senders
         self.receiver_ip = receiver_ip
         # profile_csv is consumed by the manager; kwargs are shared with all workers.
         self.receive_stats = None
@@ -537,6 +554,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
 
         self.rank: int = -1
         self.world_size: int = 0
+        self.sender_id: int = -1
+        self.active_senders: int = 1
         self.target_urls: list[str] = []
         self._receiver: _BucketHTTPReceiver | None = None
         self._send_pool: ThreadPoolExecutor | None = None
@@ -554,10 +573,10 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
     def prepare(self) -> dict[str, Any]:
         # Rollout workers (and non-master workers that might receive) lazily bind an
         # embedded HTTP receiver once and reuse its port across steps.
+        host_ip = self.receiver_ip or _get_node_ip()
         if not self.is_master and self._receiver is None:
-            bind_ip = self.receiver_ip or _get_node_ip()
             self._receiver = _BucketHTTPReceiver(
-                bind_ip=bind_ip,
+                bind_ip=host_ip,
                 listen_ip=self.receiver_ip,
                 max_queue_items=self.max_queue_items,
                 http_timeout=self.http_timeout,
@@ -568,6 +587,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         return {
             "is_master": self.is_master,
             "recv_url": self._receiver.url if self._receiver is not None else None,
+            "host_ip": host_ip,
+            "num_senders": self.num_senders,
         }
 
     @classmethod
@@ -577,27 +598,73 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         rollout_world_size: int,
         metadata: list[dict[str, Any]],
     ) -> tuple[dict[str, list[Any]], dict[str, list[Any]]]:
+        actor_meta = metadata[:actor_wg_world_size]
         rollout_meta = metadata[actor_wg_world_size : actor_wg_world_size + rollout_world_size]
         rollout_urls = [m["recv_url"] for m in rollout_meta]
         if any(not u for u in rollout_urls):
             raise RuntimeError(f"[crossdc_http] rollout worker missing recv_url in prepare(): {rollout_meta}")
 
-        # Actor rank 0 sends; other actor ranks consume generator without sending.
+        requested_senders = max(1, int(actor_meta[0].get("num_senders", 1))) if actor_meta else 1
+        active_senders = min(actor_wg_world_size, requested_senders)
+
+        # Pick P actor sender ranks round-robin across distinct host IPs (rank 0 always sender 0)
+        # so multi-node training spreads D2H, snapshot memory, and CPU encoding across hosts.
+        host_buckets: dict[str, list[int]] = {}
+        for idx, meta in enumerate(actor_meta):
+            host = str(meta.get("host_ip") or f"rank-{idx}")
+            host_buckets.setdefault(host, []).append(idx)
+        chosen: list[int] = []
+        round_idx = 0
+        host_lists = list(host_buckets.values())
+        while len(chosen) < active_senders:
+            progressed = False
+            for indices in host_lists:
+                if round_idx < len(indices):
+                    chosen.append(indices[round_idx])
+                    progressed = True
+                    if len(chosen) == active_senders:
+                        break
+            if not progressed:
+                break
+            round_idx += 1
+
+        sender_ids = [-1] * actor_wg_world_size
+        actor_ranks = [-1] * actor_wg_world_size
+        for sid, actor_idx in enumerate(chosen):
+            sender_ids[actor_idx] = sid
+            actor_ranks[actor_idx] = 0
+
         actor_kwargs = {
-            "rank": [0] + [-1] * (actor_wg_world_size - 1),
+            "rank": actor_ranks,
             "world_size": [rollout_world_size + 1] * actor_wg_world_size,
             "rollout_urls": [rollout_urls] * actor_wg_world_size,
+            "sender_id": sender_ids,
+            "num_senders": [active_senders] * actor_wg_world_size,
         }
         rollout_kwargs = {
             "rank": list(range(1, rollout_world_size + 1)),
             "world_size": [rollout_world_size + 1] * rollout_world_size,
             "rollout_urls": [rollout_urls] * rollout_world_size,
+            "sender_id": [-1] * rollout_world_size,
+            "num_senders": [active_senders] * rollout_world_size,
         }
         return actor_kwargs, rollout_kwargs
 
-    def init_process_group(self, rank: int, world_size: int, rollout_urls: list[str]) -> None:
+    def init_process_group(
+        self,
+        rank: int,
+        world_size: int,
+        rollout_urls: list[str],
+        sender_id: int | None = None,
+        num_senders: int = 1,
+    ) -> None:
         self.rank = int(rank)
         self.world_size = int(world_size)
+        self.active_senders = max(1, int(num_senders))
+        if self.rank == 0:
+            self.sender_id = 0 if sender_id is None else int(sender_id)
+        else:
+            self.sender_id = -1
 
         if self.rank == 0:
             if self.forward_mode == "direct" or len(rollout_urls) <= 1:
@@ -609,7 +676,10 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 self._send_pool.shutdown(wait=False)
             self._send_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.target_urls))))
             logger.info(
-                "[crossdc_http] actor rank0 topology mode=%s wan_targets=%d total_rollouts=%d delta=%s bw_mbps=%.1f",
+                "[crossdc_http] actor sender=%d/%d topology mode=%s wan_targets=%d total_rollouts=%d "
+                "delta=%s bw_mbps=%.1f",
+                self.sender_id,
+                self.active_senders,
                 self.forward_mode,
                 len(self.target_urls),
                 len(rollout_urls),
@@ -819,6 +889,7 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         hdr_json = json.dumps(
             {
                 "step": step_id,
+                "sender_id": self.sender_id,
                 "seq": seq,
                 "is_last": is_last,
                 "codec": codec,
@@ -861,7 +932,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
 
         self._step_counter += 1
         step_id = int(global_steps) if global_steps is not None else self._step_counter
-        limiter = _BandwidthLimiter(self.bandwidth_limit_mbps) if self.bandwidth_limit_mbps > 0 else None
+        per_sender_bw = self.bandwidth_limit_mbps / self.active_senders if self.bandwidth_limit_mbps > 0 else 0.0
+        limiter = _BandwidthLimiter(per_sender_bw) if per_sender_bw > 0 else None
 
         is_seed = self.enable_delta and not self._sender_snapshot
         stats = self._send_stats = (
@@ -906,8 +978,19 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 finish(stats, "weight_export_seconds", start)
                 yield item
 
+        async def shard_export(source):
+            # All actor ranks must advance the FSDP generator in lockstep; each active
+            # sender only materializes/encodes its 1/P slice (idx % P == sender_id).
+            idx = 0
+            async for item in ensure_async_iterator(source):
+                if idx % self.active_senders == self.sender_id:
+                    yield item
+                idx += 1
+
         if stats is not None:
             weights = timed_export(weights)
+        if self.active_senders > 1:
+            weights = shard_export(weights)
         t0 = time.monotonic()
         raw_total = 0
         wire_total = 0
@@ -1058,9 +1141,11 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         ratio = (wire_total / raw_total) if raw_total > 0 else 1.0
         eff_mbps = (wire_total * 8.0) / elapsed / 1_000_000.0
         logger.info(
-            "[crossdc_http] step=%d mode=%s delta=%s sent %d tensors (%d delta): "
+            "[crossdc_http] step=%d sender=%d/%d mode=%s delta=%s sent %d tensors (%d delta): "
             "raw=%.2fMB wire=%.2fMB (ratio=%.3f) buckets=%d time=%.2fs eff_rate=%.1fMbps",
             step_id,
+            self.sender_id,
+            self.active_senders,
             self.forward_mode,
             self.enable_delta,
             num_tensors,
@@ -1152,24 +1237,61 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             if self.decode_workers > 1 and self._decode_pool is None:
                 self._decode_pool = ThreadPoolExecutor(self.decode_workers)
             pool = self._decode_pool
-            while True:
+            done_senders: set[int] = set()
+            while len(done_senders) < self.active_senders:
                 item = await next_bucket()
                 async with aclosing(self._decoded_bucket(item, pool, stats)) as decoded:
                     async for name, tensor in decoded:
                         yield name, to_device(tensor)
                 if item.is_last:
-                    break
+                    done_senders.add(item.sender_id)
             return
 
-        async def _chunk_gen() -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
-            while True:
-                item = await next_bucket()
-                for _, tm in item.bucket_meta.items():
-                    raw_slice = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
-                    u8 = _bytes_to_uint8_tensor(raw_slice)
-                    yield tm, u8
-                if item.is_last:
-                    break
+        if self.active_senders == 1:
+            async def _chunk_gen() -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
+                while True:
+                    item = await next_bucket()
+                    for _, tm in item.bucket_meta.items():
+                        raw_slice = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
+                        u8 = _bytes_to_uint8_tensor(raw_slice)
+                        yield tm, u8
+                    if item.is_last:
+                        break
 
-        async for name, weight in merge_weight_chunks(_chunk_gen(), self.bucket_size):
-            yield name, to_device(weight)
+            async for name, weight in merge_weight_chunks(_chunk_gen(), self.bucket_size):
+                yield name, to_device(weight)
+            return
+
+        # Multi-sender dense mode: chunks from different senders may interleave in the
+        # shared HTTP queue, so reassemble chunked tensors per tensor name.
+        done_senders = set()
+        partial: dict[str, tuple[torch.Tensor, torch.Tensor, int]] = {}
+        while len(done_senders) < self.active_senders:
+            item = await next_bucket()
+            for _, tm in item.bucket_meta.items():
+                raw_slice = item.raw_bytes[tm.offset : tm.offset + tm.chunk_size]
+                u8 = _bytes_to_uint8_tensor(raw_slice)
+                nbytes = tm.shape.numel() * tm.dtype.itemsize
+                if nbytes <= self.bucket_size and tm.chunk_offset == 0 and tm.chunk_size == nbytes:
+                    yield tm.name, to_device(u8.view(tm.dtype).view(tm.shape))
+                    continue
+                state = partial.get(tm.name)
+                if state is None:
+                    assert tm.chunk_offset == 0, f"Chunk offset must be 0, but got {tm}"
+                    merge_weight = torch.empty(tm.shape, dtype=tm.dtype, device=u8.device)
+                    merge_buf = merge_weight.view(-1).view(torch.uint8)
+                    merge_offset = 0
+                else:
+                    merge_weight, merge_buf, merge_offset = state
+                assert merge_offset == tm.chunk_offset, f"Chunk offset mismatch for {tm.name}: {merge_offset} vs {tm}"
+                merge_buf[tm.chunk_offset : tm.chunk_offset + tm.chunk_size] = u8
+                merge_offset += tm.chunk_size
+                if merge_offset == nbytes:
+                    partial.pop(tm.name, None)
+                    yield tm.name, to_device(merge_weight)
+                else:
+                    partial[tm.name] = (merge_weight, merge_buf, merge_offset)
+            if item.is_last:
+                done_senders.add(item.sender_id)
+        if partial:
+            raise RuntimeError(f"[crossdc_http] incomplete chunked tensors after all senders finished: {list(partial)}")

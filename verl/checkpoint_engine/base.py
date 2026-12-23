@@ -549,10 +549,16 @@ class CheckpointEngineManager:
         )
         # The sender workers return the engine's per-sync metrics (empty for
         # backends that don't track any); merge and hand them to the trainer.
-        sync_metrics: dict = {}
-        for result in results[: actor_wg.world_size]:
-            if isinstance(result, dict):
-                sync_metrics.update(result)
+        actor_results = results[: actor_wg.world_size]
+        if self.backend == "crossdc_http":
+            from verl.checkpoint_engine.crossdc_delta.profile import summarize_senders
+
+            sync_metrics: dict = summarize_senders(actor_results)
+        else:
+            sync_metrics = {}
+            for result in actor_results:
+                if isinstance(result, dict):
+                    sync_metrics.update(result)
 
         # 6. finalize all workers
         ray.get(

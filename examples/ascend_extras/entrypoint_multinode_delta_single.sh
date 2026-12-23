@@ -83,6 +83,7 @@ RAY_PORT="${RAY_PORT:-6401}"
 FORWARD_MODE="${FORWARD_MODE:-tree}"
 ENABLE_DELTA="${ENABLE_DELTA:-False}"
 DELTA_CODEC="${DELTA_CODEC:-tile_uint16}"
+NUM_SENDERS="${NUM_SENDERS:-1}"
 BW_MBPS="${BW_MBPS:-0.0}"
 BUCKET_MB="${BUCKET_MB:-256}"
 CROSSDC_PROFILE="${CROSSDC_PROFILE:-True}"
@@ -259,8 +260,10 @@ RAY_ENV=(
   env
   "PYTHONPATH=${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
   "MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}"
-  "MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-1048576}"
 )
+if [[ -n "${MALLOC_MMAP_THRESHOLD_:-}" ]]; then
+  RAY_ENV+=("MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_}")
+fi
 RAY_TMP="/tmp/ray_delta_single_$$"
 mkdir -p "${RAY_TMP}"
 ray stop --force >/dev/null 2>&1 || true
@@ -386,6 +389,7 @@ python3 -m verl.trainer.main_ppo \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.count_changes="${CROSSDC_COUNT_CHANGES}" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.encode_workers="${CROSSDC_ENCODE_WORKERS}" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.decode_workers="${CROSSDC_DECODE_WORKERS}" \
+  +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.num_senders="${NUM_SENDERS}" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.profile_csv="${OUT_DIR}/sync.csv" \
   +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.crossdc_http.bandwidth_limit_mbps="${BW_MBPS}" \
   ray_kwargs.ray_init.address="${HEAD_IP}:${RAY_PORT}" \

@@ -32,6 +32,56 @@ def finish(stats, key, started):
     return 0.0
 
 
+_SENDER_MAX_KEYS = {
+    "crossdc_http/sync_seconds",
+    "crossdc_http/encode_wait_seconds",
+    "crossdc_http/diff_seconds",
+    "crossdc_http/encode_seconds",
+    "crossdc_http/compress_seconds",
+    "crossdc_http/pack_seconds",
+    "crossdc_http/http_post_seconds",
+    "crossdc_http/weight_export_seconds",
+    "crossdc_http/device_to_cpu_seconds",
+    "crossdc_http/count_seconds",
+}
+
+_SENDER_META_KEYS = {
+    "crossdc_http/count_changes",
+    "crossdc_http/encode_workers",
+    "crossdc_http/decode_workers",
+    "crossdc_http/tile_buffered_decode",
+    "crossdc_http/seed",
+}
+
+
+def summarize_senders(senders):
+    """Aggregate metrics across P parallel actor senders into a single global view."""
+    results = [row for row in senders if isinstance(row, dict) and row]
+    if not results:
+        return {}
+    if len(results) == 1:
+        return dict(results[0])
+
+    merged = {}
+    for key in results[0]:
+        vals = [row[key] for row in results if key in row]
+        if key in _SENDER_MAX_KEYS:
+            merged[key] = max(vals)
+        elif key in _SENDER_META_KEYS:
+            merged[key] = max(vals)
+        elif key in ("crossdc_http/compression_ratio", "crossdc_http/effective_mbps"):
+            continue
+        else:
+            merged[key] = sum(vals)
+
+    raw_mb = merged.get("crossdc_http/raw_mb", 0.0)
+    wire_mb = merged.get("crossdc_http/wire_mb", 0.0)
+    elapsed = max(1e-6, float(merged.get("crossdc_http/sync_seconds", 0.0)))
+    merged["crossdc_http/compression_ratio"] = (wire_mb / raw_mb) if raw_mb > 0 else 1.0
+    merged["crossdc_http/effective_mbps"] = (wire_mb * 8.0) / elapsed
+    return merged
+
+
 def summarize_receivers(receivers):
     """Maximum per phase across receivers. Maxima may come from different ranks."""
     results = [row for row in receivers if isinstance(row, dict)]

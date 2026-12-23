@@ -498,6 +498,86 @@ class CrossDCHttpCheckpointEngineTest(unittest.TestCase):
         finally:
             recv.close()
 
+    def test_multi_sender_sharded_delta_and_dense_lossless(self):
+        mod, _ = _load_crossdc_engine_module()
+        cls = mod.CrossDCHttpCheckpointEngine
+
+        # Multi-sender host-spreading topology selection.
+        meta = [
+            {"is_master": True, "recv_url": None, "host_ip": "10.0.0.1", "num_senders": 3},
+            {"is_master": False, "recv_url": None, "host_ip": "10.0.0.1", "num_senders": 3},
+            {"is_master": False, "recv_url": None, "host_ip": "10.0.0.2", "num_senders": 3},
+            {"is_master": False, "recv_url": None, "host_ip": "10.0.0.2", "num_senders": 3},
+            {"is_master": False, "recv_url": "http://10.0.0.3:9000/bucket", "host_ip": "10.0.0.3", "num_senders": 3},
+        ]
+        akw, rkw = cls.build_topology(4, 1, meta)
+        self.assertEqual(akw["rank"], [0, 0, 0, -1])
+        self.assertEqual(akw["sender_id"], [0, 2, 1, -1])
+        self.assertEqual(rkw["num_senders"], [3])
+
+        # Multi-sender Tile16 delta (seed + steady) and dense with chunked tensors.
+        for enable_delta in (True, False):
+            with self.subTest(enable_delta=enable_delta):
+                kwargs = {
+                    "bucket_size": 1 << 20,
+                    "forward_mode": "tree",
+                    "enable_delta": enable_delta,
+                    "delta_codec": "tile_uint16",
+                    "num_senders": 2,
+                    "profile": True,
+                }
+                if enable_delta:
+                    kwargs.update(encode_workers=2, decode_workers=2)
+                actors, rollouts = self._wire_cluster(cls, num_actor=4, num_rollout=3, **kwargs)
+                try:
+                    sd1 = {
+                        "layer.big0": torch.randn(1024, 768, dtype=torch.bfloat16),  # >1MB chunked in dense
+                        "layer.big1": torch.randn(1024, 768, dtype=torch.bfloat16),
+                        "layer.s0": torch.randn(256, 256, dtype=torch.bfloat16),
+                        "layer.s1": torch.randn(256, 256, dtype=torch.bfloat16),
+                        "layer.gate": torch.randn(64, 64, dtype=torch.float32),
+                    }
+                    async def _round(sd, step):
+                        async def _recv(eng):
+                            got = {}
+                            async for name, t in eng.receive_weights(global_steps=step):
+                                got[name] = t.clone()
+                            return got
+
+                        r_tasks = [asyncio.create_task(_recv(e)) for e in rollouts]
+                        s_tasks = [
+                            asyncio.create_task(e.send_weights(((k, v) for k, v in sd.items()), global_steps=step))
+                            for e in actors
+                        ]
+                        s_res = await asyncio.gather(*s_tasks)
+                        r_res = await asyncio.gather(*r_tasks)
+                        return s_res, r_res
+
+                    s1, r1 = asyncio.run(_round(sd1, step=1))
+                    active1 = [m for m in s1 if m]
+                    self.assertEqual(len(active1), 2)
+                    self.assertEqual(sum(m["crossdc_http/tensors"] for m in active1), len(sd1))
+                    for got in r1:
+                        self.assertEqual(set(got.keys()), set(sd1.keys()))
+                        for k, ref in sd1.items():
+                            self.assertTrue(torch.equal(got[k], ref), f"step1 mismatch on {k}")
+
+                    if enable_delta:
+                        sd2 = {k: v.clone() for k, v in sd1.items()}
+                        sd2["layer.big0"][0, :16] += 0.05
+                        sd2["layer.big1"][0, :16] -= 0.05
+                        s2, r2 = asyncio.run(_round(sd2, step=2))
+                        active2 = [m for m in s2 if m]
+                        self.assertEqual(len(active2), 2)
+                        self.assertEqual(sum(m["crossdc_http/delta_tensors"] for m in active2), 4.0)
+                        for got in r2:
+                            self.assertEqual(set(got.keys()), set(sd2.keys()))
+                            for k, ref in sd2.items():
+                                self.assertTrue(torch.equal(got[k], ref), f"step2 mismatch on {k}")
+                finally:
+                    for e in actors + rollouts:
+                        e.close()
+
 
 if __name__ == "__main__":
     unittest.main()
