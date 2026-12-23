@@ -64,6 +64,7 @@ fi
 
 # Topology & training knobs
 NPUS_PER_NODE="${NPUS_PER_NODE:-8}"
+ROLLOUT_NPUS_PER_NODE="${ROLLOUT_NPUS_PER_NODE:-${NPUS_PER_NODE}}"
 TRAIN_NODES="${TRAIN_NODES:-2}"
 ROLLOUT_NODES="${ROLLOUT_NODES:-1}"
 ROLLOUT_TP="${ROLLOUT_TP:-4}"
@@ -254,7 +255,12 @@ if spec is None or spec.origin is None:
 print(f"[delta-single] vllm check ok: origin={spec.origin} cwd={os.getcwd()}")
 PY
 
-RAY_ENV=(env "PYTHONPATH=${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}")
+RAY_ENV=(
+  env
+  "PYTHONPATH=${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+  "MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}"
+  "MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-1048576}"
+)
 RAY_TMP="/tmp/ray_delta_single_$$"
 mkdir -p "${RAY_TMP}"
 ray stop --force >/dev/null 2>&1 || true
@@ -362,7 +368,7 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.hybrid_engine=False \
   trainer.n_gpus_per_node="${NPUS_PER_NODE}" \
   trainer.nnodes="${TRAIN_NODES}" \
-  actor_rollout_ref.rollout.n_gpus_per_node="${NPUS_PER_NODE}" \
+  actor_rollout_ref.rollout.n_gpus_per_node="${ROLLOUT_NPUS_PER_NODE}" \
   actor_rollout_ref.rollout.nnodes="${ROLLOUT_NODES}" \
   actor_rollout_ref.rollout.name=vllm \
   actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP}" \

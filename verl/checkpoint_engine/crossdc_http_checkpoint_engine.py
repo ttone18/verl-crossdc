@@ -45,6 +45,8 @@ Design highlights:
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import http.client
 import json
 import logging
@@ -54,7 +56,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, nullcontext
+from contextlib import aclosing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, AsyncGenerator, Generator
@@ -410,7 +412,10 @@ class _BucketHTTPReceiver:
                 continue
 
     def set_forward_peers(self, peers: list[str]) -> None:
-        self.forward_peers = list(peers)
+        new_peers = list(peers)
+        if new_peers == self.forward_peers:
+            return
+        self.forward_peers = new_peers
         self._forward_pool.shutdown(wait=False)
         self._forward_pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(self.forward_peers) or 1)))
 
@@ -427,6 +432,15 @@ def _tensor_to_bytes_cpu(t: torch.Tensor) -> bytes:
     """Convert any tensor (CPU/CUDA/NPU) to contiguous raw uint8 bytes on CPU."""
     cpu_u8 = t.detach().contiguous().view(-1).view(torch.uint8).to("cpu", non_blocking=False)
     return cpu_u8.numpy().tobytes()
+
+
+def _malloc_trim() -> None:
+    """Return freed glibc heap arenas to the OS on Linux after a sync round."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _bytes_to_uint8_tensor(raw: bytes | memoryview) -> torch.Tensor:
@@ -526,6 +540,8 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         self.target_urls: list[str] = []
         self._receiver: _BucketHTTPReceiver | None = None
         self._send_pool: ThreadPoolExecutor | None = None
+        self._encode_pool: ThreadPoolExecutor | None = None
+        self._decode_pool: ThreadPoolExecutor | None = None
         self._step_counter: int = 0
 
         # Per-parameter CPU byte snapshots persist between synchronization steps.
@@ -616,10 +632,19 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
         if self._send_pool is not None:
             self._send_pool.shutdown(wait=True)
             self._send_pool = None
+        if self.enable_delta:
+            gc.collect()
+            _malloc_trim()
 
     def close(self) -> None:
         """Explicitly tear down embedded HTTP receiver and snapshots (for tests/shutdown)."""
         self.finalize()
+        if self._encode_pool is not None:
+            self._encode_pool.shutdown(wait=True)
+            self._encode_pool = None
+        if self._decode_pool is not None:
+            self._decode_pool.shutdown(wait=True)
+            self._decode_pool = None
         if self._receiver is not None:
             self._receiver.close()
             self._receiver = None
@@ -921,42 +946,43 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
                 pending_chunks = []
                 pending_bytes = 0
 
-            executor = ThreadPoolExecutor(self.encode_workers) if self.encode_workers > 1 else nullcontext()
+            if self.encode_workers > 1 and self._encode_pool is None:
+                self._encode_pool = ThreadPoolExecutor(self.encode_workers)
+            pool = self._encode_pool
             try:
-                with executor as pool:
-                    async with aclosing(self._encoded_tensors(weights, pool, stats)) as tensors:
-                        async for name, shape, dtype, raw_size, codec, encoded in tensors:
-                            raw_total += raw_size
-                            num_tensors += 1
-                            if codec != "raw":
-                                num_delta_tensors += 1
+                async with aclosing(self._encoded_tensors(weights, pool, stats)) as tensors:
+                    async for name, shape, dtype, raw_size, codec, encoded in tensors:
+                        raw_total += raw_size
+                        num_tensors += 1
+                        if codec != "raw":
+                            num_delta_tensors += 1
 
-                            start = time.perf_counter() if stats is not None else 0.0
-                            meta = TensorMeta(
-                                name=name,
-                                shape=shape,
-                                dtype=dtype,
-                                chunk_offset=0,
-                                chunk_size=len(encoded),
-                                offset=pending_bytes,
-                            )
-                            entry_bytes = _entry_size(meta)
-                            finish(stats, "pack_seconds", start)
-                            if pending_meta and (
-                                codec != pending_codec
-                                or pending_bytes + len(encoded) > self.bucket_size
-                                or meta_bytes + entry_bytes > _META_LIMIT
-                                or name in pending_meta
-                            ):
-                                await _flush_pending(is_last=False)
-                                meta.offset = 0
-                            meta_bytes += entry_bytes
-                            pending_codec = codec
-                            pending_meta[name] = meta
-                            pending_chunks.append(encoded)
-                            pending_bytes += len(encoded)
+                        start = time.perf_counter() if stats is not None else 0.0
+                        meta = TensorMeta(
+                            name=name,
+                            shape=shape,
+                            dtype=dtype,
+                            chunk_offset=0,
+                            chunk_size=len(encoded),
+                            offset=pending_bytes,
+                        )
+                        entry_bytes = _entry_size(meta)
+                        finish(stats, "pack_seconds", start)
+                        if pending_meta and (
+                            codec != pending_codec
+                            or pending_bytes + len(encoded) > self.bucket_size
+                            or meta_bytes + entry_bytes > _META_LIMIT
+                            or name in pending_meta
+                        ):
+                            await _flush_pending(is_last=False)
+                            meta.offset = 0
+                        meta_bytes += entry_bytes
+                        pending_codec = codec
+                        pending_meta[name] = meta
+                        pending_chunks.append(encoded)
+                        pending_bytes += len(encoded)
 
-                    await _flush_pending(is_last=True)
+                await _flush_pending(is_last=True)
             except (Exception, asyncio.CancelledError):
                 # A partially sent step is not a safe sender baseline. Reseed on the next attempt.
                 self._sender_snapshot.clear()
@@ -1123,15 +1149,16 @@ class CrossDCHttpCheckpointEngine(CheckpointEngine):
             return tensor
 
         if self.enable_delta:
-            executor = ThreadPoolExecutor(self.decode_workers) if self.decode_workers > 1 else nullcontext()
-            with executor as pool:
-                while True:
-                    item = await next_bucket()
-                    async with aclosing(self._decoded_bucket(item, pool, stats)) as decoded:
-                        async for name, tensor in decoded:
-                            yield name, to_device(tensor)
-                    if item.is_last:
-                        break
+            if self.decode_workers > 1 and self._decode_pool is None:
+                self._decode_pool = ThreadPoolExecutor(self.decode_workers)
+            pool = self._decode_pool
+            while True:
+                item = await next_bucket()
+                async with aclosing(self._decoded_bucket(item, pool, stats)) as decoded:
+                    async for name, tensor in decoded:
+                        yield name, to_device(tensor)
+                if item.is_last:
+                    break
             return
 
         async def _chunk_gen() -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
